@@ -13,7 +13,8 @@
   },
   "pi": {
     "extensions": [
-      "./extensions/tps-tracker/index.ts"
+      "./extensions/tps-tracker/index.ts",
+      "./extensions/comment-guidelines/index.ts"
     ],
     "skills": [
       "./skills"

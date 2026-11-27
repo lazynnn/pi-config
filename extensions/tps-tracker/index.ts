@@ -3,6 +3,7 @@ import {
     type AgentEndEvent,
     type ExtensionAPI,
     type ExtensionContext,
+    type MessageEndEvent,
     type SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
 import { Text, Container } from "@earendil-works/pi-tui";
@@ -15,12 +16,20 @@ interface TpsRecord {
     seconds: number;
 }
 
+interface RequestTps {
+    tps: number;
+    outputTokens: number;
+    seconds: number;
+}
+
 export default function(pi: ExtensionAPI) {
     const EXTENSION_TYPE: string = "lazy.pi.tps.tracker";
     const MAX_WINDOW_SIZE: number = 30;
     const tpsHistory: TpsRecord[] = [];
     let counter: number = 1;
-    let turnStart: number | null = null;
+    let inAgentStep: boolean = false;
+    let requestStart: number | null = null;
+    let stepRequests: RequestTps[] = [];
 
     pi.on(
         "session_start",
@@ -59,46 +68,94 @@ export default function(pi: ExtensionAPI) {
         },
     );
 
-    // start of generation
+    // start of agent step
     pi.on("agent_start", () => {
-        turnStart = Date.now();
+        inAgentStep = true;
+        requestStart = null;
+        stepRequests = [];
     });
 
-    // end of generation
-    pi.on("agent_end", (_event: AgentEndEvent, _ctx: ExtensionContext) => {
-        if (turnStart === null) {
+    // start of each turn / request in the step
+    pi.on("turn_start", () => {
+        if (!inAgentStep) {
             return;
         }
-        const elapsedSeconds = (Date.now() - turnStart) / 1000;
-        turnStart = null;
+        requestStart = Date.now();
+    });
+
+    // refine start timestamp to when the provider HTTP request is actually sent
+    pi.on("before_provider_request", () => {
+        if (!inAgentStep || requestStart === null) {
+            return;
+        }
+        requestStart = Date.now();
+    });
+
+    // end of each assistant message (before any tool execution)
+    pi.on("message_end", (event: MessageEndEvent, ctx: ExtensionContext) => {
+        if (!inAgentStep || requestStart === null) {
+            return;
+        }
+        if (event.message.role !== "assistant") {
+            return;
+        }
+
+        const elapsedSeconds = (Date.now() - requestStart) / 1000;
+        requestStart = null;
         if (elapsedSeconds <= 0) {
             return;
         }
 
-        let outputTokens = 0;
-        for (let msg of _event.messages) {
-            // @ts-ignore
-            outputTokens += msg?.usage?.output || 0;
-        }
-
+        const outputTokens =
+            (event.message as { usage?: { output?: number } })?.usage?.output || 0;
         if (outputTokens <= 0) {
             return;
         }
 
         const tps = outputTokens / elapsedSeconds;
+        stepRequests.push({
+            tps,
+            outputTokens,
+            seconds: elapsedSeconds,
+        });
+
+        if (ctx.hasUI) {
+            const avgSoFar =
+                stepRequests.reduce((sum, r) => sum + r.tps, 0) / stepRequests.length;
+            ctx.ui.setStatus("tps", `⚡${avgSoFar.toFixed(1)} tok/s`);
+        }
+    });
+
+    // end of agent step: average all recorded request TPS values
+    pi.on("agent_end", (_event: AgentEndEvent, _ctx: ExtensionContext) => {
+        inAgentStep = false;
+        requestStart = null;
+        if (stepRequests.length === 0) {
+            return;
+        }
+
+        const avgTps =
+            stepRequests.reduce((sum, r) => sum + r.tps, 0) / stepRequests.length;
+        const totalOutputTokens = stepRequests.reduce(
+            (sum, r) => sum + r.outputTokens,
+            0,
+        );
+        const totalSeconds = stepRequests.reduce((sum, r) => sum + r.seconds, 0);
+        stepRequests = [];
+
         if (tpsHistory.length >= MAX_WINDOW_SIZE) {
             tpsHistory.shift();
         }
         tpsHistory.push({
             idx: counter++,
-            tps: tps,
-            outputTokens: outputTokens,
-            seconds: elapsedSeconds,
+            tps: avgTps,
+            outputTokens: totalOutputTokens,
+            seconds: totalSeconds,
         });
         pi.appendEntry(EXTENSION_TYPE, tpsHistory.at(-1));
 
         if (_ctx.hasUI) {
-            _ctx.ui.setStatus("tps", `⚡${tps.toFixed(1)} tok/s`);
+            _ctx.ui.setStatus("tps", `⚡${avgTps.toFixed(1)} tok/s`);
         }
     });
 
