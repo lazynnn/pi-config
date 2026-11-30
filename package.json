@@ -14,7 +14,8 @@
   "pi": {
     "extensions": [
       "./extensions/tps-tracker/index.ts",
-      "./extensions/comment-guidelines/index.ts"
+      "./extensions/comment-guidelines/index.ts",
+      "./extensions/swarm/index.ts"
     ],
     "skills": [
       "./skills"

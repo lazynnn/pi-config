@@ -1,0 +1,469 @@
+import * as assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { describe, it } from "node:test";
+import { SwarmBoard } from "./board.ts";
+import {
+	type ModelLike,
+	type ModelRegistryLike,
+	SwarmManager,
+	type WorkerSession,
+	type WorkerSessionFactoryArgs,
+} from "./manager.ts";
+import { prepareWorkspace } from "./workspace.ts";
+
+class MockWorkerSession implements WorkerSession {
+	public prompts: string[] = [];
+	public models: ModelLike[] = [];
+	public aborted = 0;
+	public disposed = false;
+	public model?: ModelLike;
+	public sessionFile?: string;
+	public isStreaming = false;
+	private listeners = new Set<(event: any) => void>();
+	private promptGate: (() => void) | null = null;
+	private promptResolvers: Array<() => void> = [];
+
+	public readonly args: WorkerSessionFactoryArgs;
+	private readonly opts?: { holdPrompt?: boolean; onPrompt?: (text: string, session: MockWorkerSession) => void };
+
+	constructor(
+		args: WorkerSessionFactoryArgs,
+		opts?: { holdPrompt?: boolean; onPrompt?: (text: string, session: MockWorkerSession) => void },
+	) {
+		this.args = args;
+		this.opts = opts;
+		this.model = args.model;
+		this.sessionFile = `/tmp/mock-session-${args.workerName}.jsonl`;
+	}
+
+	public async prompt(text: string): Promise<void> {
+		this.isStreaming = true;
+		this.prompts.push(text);
+		this.opts?.onPrompt?.(text, this);
+		if (this.opts?.holdPrompt) {
+			await new Promise<void>((resolve) => {
+				this.promptGate = resolve;
+			});
+		}
+		this.isStreaming = false;
+		const resolvers = this.promptResolvers.splice(0);
+		for (const r of resolvers) r();
+	}
+
+	public releasePrompt(): void {
+		const gate = this.promptGate;
+		this.promptGate = null;
+		gate?.();
+	}
+
+	public emit(event: any): void {
+		for (const l of this.listeners) l(event);
+	}
+
+	public async abort(): Promise<void> {
+		this.aborted++;
+		this.releasePrompt();
+	}
+
+	public async setModel(model: ModelLike): Promise<void> {
+		this.model = model;
+		this.models.push(model);
+	}
+
+	public subscribe(listener: (event: any) => void): () => void {
+		this.listeners.add(listener);
+		return () => {
+			this.listeners.delete(listener);
+		};
+	}
+
+	public dispose(): void {
+		this.disposed = true;
+		this.releasePrompt();
+	}
+}
+
+async function waitForCondition(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!predicate()) {
+		if (Date.now() > deadline) {
+			throw new Error("Timed out waiting for condition");
+		}
+		await new Promise((r) => setTimeout(r, 10));
+	}
+}
+
+function createMockRegistry(): ModelRegistryLike {
+	const available: ModelLike[] = [
+		{ provider: "anthropic", id: "claude-sonnet-4", name: "Claude Sonnet 4" },
+		{ provider: "openai", id: "gpt-4o", name: "GPT-4o" },
+	];
+	const all: ModelLike[] = [
+		...available,
+		{ provider: "google", id: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+	];
+	return {
+		getAvailable: () => available,
+		getAll: () => all,
+		find: (provider, id) => all.find((m) => m.provider === provider && m.id === id),
+	};
+}
+
+describe("SwarmManager", () => {
+	it("spawns single worker, n copies, and sharded tasks", async () => {
+		const board = new SwarmBoard();
+		const sessions = new Map<string, MockWorkerSession>();
+		const manager = new SwarmManager({
+			board,
+			cwd: "/tmp/repo",
+			modelRegistry: createMockRegistry(),
+			getCoordinatorModel: () => ({ provider: "anthropic", id: "claude-sonnet-4" }),
+			sessionFactory: async (args) => {
+				const s = new MockWorkerSession(args);
+				sessions.set(args.workerName, s);
+				return s;
+			},
+		});
+
+		const single = await manager.addWorker({ name: "architect", brief: "Design types" }, "coordinator");
+		assert.equal(single.length, 1);
+		assert.equal(single[0].name, "architect");
+		assert.equal(single[0].group, undefined);
+		assert.equal(single[0].model, "anthropic/claude-sonnet-4");
+
+		const copies = await manager.addWorker({ name: "review", brief: "Review PR", n: 2 }, "coordinator");
+		assert.deepEqual(
+			copies.map((w) => w.name),
+			["review-1", "review-2"],
+		);
+		assert.equal(copies[0].group, "review");
+		assert.equal(copies[1].group, "review");
+
+		const sharded = await manager.addWorker(
+			{ name: "pkg", brief: "Migrate package", tasks: ["auth", "billing"] },
+			"coordinator",
+		);
+		assert.deepEqual(
+			sharded.map((w) => w.name),
+			["pkg-1", "pkg-2"],
+		);
+		assert.equal(sharded[0].group, "pkg");
+
+		await waitForCondition(() => sessions.get("pkg-1")!.prompts.length === 1 && sessions.get("pkg-2")!.prompts.length === 1);
+		assert.match(sessions.get("pkg-1")!.prompts[0], /Assigned task: auth/);
+		assert.match(sessions.get("pkg-2")!.prompts[0], /Assigned task: billing/);
+
+		await manager.disposeAll();
+	});
+
+	it("validates worker names and disallows reusing existing or killed names", async () => {
+		const board = new SwarmBoard();
+		const manager = new SwarmManager({
+			board,
+			cwd: "/tmp/repo",
+			sessionFactory: async (args) => new MockWorkerSession(args),
+		});
+
+		await assert.rejects(() => manager.addWorker({ name: "BadName", brief: "x" }), /Invalid worker name/);
+		await assert.rejects(() => manager.addWorker({ name: "-starts-dash", brief: "x" }), /Invalid worker name/);
+		await assert.rejects(
+			() => manager.addWorker({ name: "a".repeat(25), brief: "x" }),
+			/Invalid worker name/,
+		);
+		await assert.rejects(() => manager.addWorker({ name: "all", brief: "x" }), /reserved/);
+		await assert.rejects(() => manager.addWorker({ name: "coordinator", brief: "x" }), /reserved/);
+		await assert.rejects(() => manager.addWorker({ name: "coordinator-1", brief: "x" }), /reserved/);
+
+		await manager.addWorker({ name: "alpha", brief: "First task" });
+		await assert.rejects(() => manager.addWorker({ name: "alpha", brief: "Dup" }), /already in use/);
+
+		await manager.killWorker("alpha", "coordinator");
+		await assert.rejects(() => manager.addWorker({ name: "alpha", brief: "Reuse killed" }), /already in use/);
+
+		await manager.disposeAll();
+	});
+
+	it("automatically wakes waiting workers on @mention and @group prefix", async () => {
+		const board = new SwarmBoard();
+		const sessions = new Map<string, MockWorkerSession>();
+		const manager = new SwarmManager({
+			board,
+			cwd: "/tmp/repo",
+			sessionFactory: async (args) => {
+				const s = new MockWorkerSession(args);
+				sessions.set(args.workerName, s);
+				return s;
+			},
+		});
+
+		await manager.addWorker({ name: "dev", brief: "Initial work", n: 2 }, "coordinator");
+
+		// Wait until both workers finish their initial turn and transition to waiting
+		await waitForCondition(
+			() => manager.getWorker("dev-1")?.state === "waiting" && manager.getWorker("dev-2")?.state === "waiting",
+		);
+		assert.equal(sessions.get("dev-1")!.prompts.length, 1);
+		assert.equal(sessions.get("dev-2")!.prompts.length, 1);
+
+		// Mention only @dev-1
+		board.post({ agent: "coordinator", text: "@dev-1 fix lint error" });
+		await waitForCondition(() => sessions.get("dev-1")!.prompts.length === 2);
+		await waitForCondition(() => manager.getWorker("dev-1")?.state === "waiting");
+		assert.equal(sessions.get("dev-2")!.prompts.length, 1);
+		assert.match(sessions.get("dev-1")!.prompts[1], /fix lint error/);
+
+		// Mention @dev group prefix -> wakes both dev-1 and dev-2
+		board.post({ agent: "coordinator", text: "@dev sync up on API" });
+		await waitForCondition(
+			() => sessions.get("dev-1")!.prompts.length === 3 && sessions.get("dev-2")!.prompts.length === 2,
+		);
+		assert.match(sessions.get("dev-1")!.prompts[2], /sync up on API/);
+		assert.match(sessions.get("dev-2")!.prompts[1], /sync up on API/);
+
+		await manager.disposeAll();
+	});
+
+	it("enforces helper ownership rules on killWorker and switchModel", async () => {
+		const board = new SwarmBoard();
+		const sessions = new Map<string, MockWorkerSession>();
+		const manager = new SwarmManager({
+			board,
+			cwd: "/tmp/repo",
+			modelRegistry: createMockRegistry(),
+			getCoordinatorModel: () => ({ provider: "anthropic", id: "claude-sonnet-4" }),
+			sessionFactory: async (args) => {
+				const s = new MockWorkerSession(args);
+				sessions.set(args.workerName, s);
+				return s;
+			},
+		});
+
+		await manager.addWorker({ name: "lead", brief: "Lead work" }, "coordinator");
+		await manager.addWorker({ name: "peer", brief: "Peer work" }, "coordinator");
+		await manager.addWorker({ name: "helper", brief: "Help lead" }, "lead");
+
+		await waitForCondition(
+			() =>
+				manager.getWorker("lead")?.state === "waiting" &&
+				manager.getWorker("peer")?.state === "waiting" &&
+				manager.getWorker("helper")?.state === "waiting",
+		);
+
+		// peer cannot kill lead's helper or lead
+		await assert.rejects(() => manager.killWorker("helper", "peer"), /Permission denied/);
+		await assert.rejects(() => manager.killWorker("lead", "peer"), /Permission denied/);
+
+		// peer cannot switch model of lead or helper
+		await assert.rejects(() => manager.switchModel("helper", "gpt-4o", "peer"), /Permission denied/);
+		await assert.rejects(() => manager.switchModel("lead", "gpt-4o", "peer"), /Permission denied/);
+
+		// lead CAN switch its own helper's model and switch itself
+		const switchedHelper = await manager.switchModel("helper", "openai/gpt-4o", "lead", "quota");
+		assert.equal(switchedHelper.model, "openai/gpt-4o");
+		assert.equal(sessions.get("helper")!.models.length, 1);
+
+		const switchedSelf = await manager.switchModel("lead", "gpt-4o", "lead");
+		assert.equal(switchedSelf.model, "openai/gpt-4o");
+
+		// lead CAN kill its own helper
+		const killed = await manager.killWorker("helper", "lead");
+		assert.equal(killed[0].state, "killed");
+		assert.equal(sessions.get("helper")!.disposed, true);
+
+		// coordinator can kill any worker
+		await manager.killWorker("peer", "coordinator");
+		assert.equal(manager.getWorker("peer")?.state, "killed");
+
+		await manager.disposeAll();
+	});
+
+	it("switchModel wakes waiting worker with resume prompt and rejects working target", async () => {
+		const board = new SwarmBoard();
+		const sessions = new Map<string, MockWorkerSession>();
+		const manager = new SwarmManager({
+			board,
+			cwd: "/tmp/repo",
+			modelRegistry: createMockRegistry(),
+			getCoordinatorModel: () => ({ provider: "anthropic", id: "claude-sonnet-4" }),
+			sessionFactory: async (args) => {
+				const s = new MockWorkerSession(args, { holdPrompt: true });
+				sessions.set(args.workerName, s);
+				return s;
+			},
+		});
+
+		await manager.addWorker({ name: "busy", brief: "Long task" }, "coordinator");
+		await waitForCondition(() => sessions.get("busy")!.prompts.length === 1);
+		assert.equal(manager.getWorker("busy")?.state, "working");
+
+		// Reject switching a non-self working worker
+		await assert.rejects(
+			() => manager.switchModel("busy", "gpt-4o", "coordinator"),
+			/must be "waiting"/,
+		);
+
+		// Let first turn complete so worker becomes waiting
+		sessions.get("busy")!.releasePrompt();
+		await waitForCondition(() => manager.getWorker("busy")?.state === "waiting");
+
+		// Switch model -> wakes worker with resume prompt
+		await manager.switchModel("busy", "gpt-4o", "coordinator", "capacity");
+		await waitForCondition(() => sessions.get("busy")!.prompts.length === 2);
+		assert.match(sessions.get("busy")!.prompts[1], /switched to openai\/gpt-4o/);
+
+		sessions.get("busy")!.releasePrompt();
+		await manager.disposeAll();
+	});
+
+	it("returns accurate getSnapshot(), captures worker activity logs, and cleans up in disposeAll()", async () => {
+		const board = new SwarmBoard({ title: "Initial" });
+		const sessions = new Map<string, MockWorkerSession>();
+		const cleanedUp: string[] = [];
+
+		const manager = new SwarmManager({
+			board,
+			cwd: "/tmp/repo",
+			swarmDir: "/tmp/swarm-state",
+			modelRegistry: createMockRegistry(),
+			sessionFactory: async (args) => {
+				const s = new MockWorkerSession(args);
+				sessions.set(args.workerName, s);
+				return s;
+			},
+			workspacePreparer: async (_repoCwd, _swarmId, workerName, mode) => ({
+				cwd: `/tmp/ws/${workerName}`,
+				branch: mode === "inherit" ? undefined : `swarm/test/${workerName}`,
+				cleanup: async () => {
+					cleanedUp.push(workerName);
+				},
+			}),
+		});
+
+		let changeCount = 0;
+		const unsub = manager.subscribe(() => {
+			changeCount++;
+		});
+
+		manager.setTitle("Feature Swarm");
+		manager.channelOp("create", { channel: "backend", topic: "API work" }, "coordinator");
+
+		await manager.addWorker(
+			{ name: "coder", brief: "Build endpoint", workspace: "share", channels: ["backend"] },
+			"coordinator",
+		);
+		await waitForCondition(() => manager.getWorker("coder")?.state === "waiting");
+
+		// Emit session tool & message events to verify activity log capture
+		const session = sessions.get("coder")!;
+		session.emit({ type: "tool_execution_start", toolName: "bash", args: { command: "ls" } });
+		session.emit({ type: "tool_execution_end", toolName: "bash", isError: false, durationMs: 42 });
+		session.emit({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: "Endpoint implemented." }] },
+		});
+
+		const log = manager.getWorkerLog("coder");
+		assert.ok(log.some((e) => e.kind === "tool" && e.text.includes("▶ bash")));
+		assert.ok(log.some((e) => e.kind === "tool" && e.text.includes("✓ bash (42ms)")));
+		assert.ok(log.some((e) => e.kind === "message" && e.text.includes("Endpoint implemented.")));
+
+		const snap = manager.getSnapshot();
+		assert.equal(snap.title, "Feature Swarm");
+		assert.equal(snap.swarmDir, "/tmp/swarm-state");
+		assert.ok(snap.head >= 1);
+		assert.ok(snap.channels.some((c) => c.name === "backend"));
+		assert.equal(snap.workers.length, 1);
+		assert.equal(snap.workers[0].name, "coder");
+		assert.equal(snap.workers[0].branch, "swarm/test/coder");
+		assert.deepEqual(snap.workers[0].channels, ["backend"]);
+		assert.ok(changeCount > 0);
+
+		unsub();
+		await manager.disposeAll();
+
+		assert.equal(session.disposed, true);
+		assert.deepEqual(cleanedUp, ["coder"]);
+		assert.equal(manager.getWorker("coder")?.state, "stopped");
+	});
+
+	it("supports fork, listModels, and channelOp subscribe/unsubscribe/archive", async () => {
+		const board = new SwarmBoard();
+		const capturedForkFiles: Record<string, string | undefined> = {};
+		const manager = new SwarmManager({
+			board,
+			cwd: "/tmp/repo",
+			modelRegistry: createMockRegistry(),
+			getCoordinatorSessionFile: () => "/tmp/coord-session.jsonl",
+			sessionFactory: async (args) => {
+				capturedForkFiles[args.workerName] = args.forkFromSessionFile;
+				return new MockWorkerSession(args);
+			},
+		});
+
+		assert.equal(manager.listModels(false).length, 2);
+		assert.equal(manager.listModels(true).length, 3);
+
+		await manager.addWorker({ name: "base", brief: "Base task", fork: "coordinator" }, "coordinator");
+		assert.equal(capturedForkFiles.base, "/tmp/coord-session.jsonl");
+
+		await manager.addWorker({ name: "child", brief: "Child task", fork: "base" }, "base");
+		assert.equal(capturedForkFiles.child, "/tmp/mock-session-base.jsonl");
+
+		manager.channelOp("create", { channel: "design", topic: "Specs" }, "coordinator");
+		manager.channelOp("subscribe", { channel: "design", member: "base" }, "coordinator");
+		assert.deepEqual(manager.getWorker("base")?.channels, ["design"]);
+
+		manager.channelOp("unsubscribe", { channel: "design", member: "base" }, "coordinator");
+		assert.deepEqual(manager.getWorker("base")?.channels, []);
+
+		const archived = manager.channelOp("archive", { channel: "design" }, "coordinator");
+		assert.equal((archived as { archived: boolean }).archived, true);
+
+		await manager.disposeAll();
+	});
+});
+
+describe("prepareWorkspace", () => {
+	it("handles inherit, share (worktree), branch (local clone), and rejects non-git repos", async () => {
+		const nonGitDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-swarm-nongit-"));
+		const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-swarm-repo-"));
+		try {
+			const inherited = await prepareWorkspace(nonGitDir, "sw1", "w1", "inherit");
+			assert.equal(inherited.cwd, nonGitDir);
+			assert.equal(inherited.branch, undefined);
+			assert.equal(inherited.cleanup, undefined);
+
+			await assert.rejects(
+				() => prepareWorkspace(nonGitDir, "sw1", "w1", "share"),
+				/not inside a git repository/,
+			);
+
+			// Initialize a real temporary git repo with one commit
+			execFileSync("git", ["init", "-q"], { cwd: repoDir });
+			execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+			execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+			await fs.writeFile(path.join(repoDir, "README.md"), "hello\n");
+			execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+			execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+
+			const shared = await prepareWorkspace(repoDir, "swtest", "wt-worker", "share");
+			assert.equal(shared.branch, "swarm/swtest/wt-worker");
+			assert.equal((await fs.readFile(path.join(shared.cwd, "README.md"), "utf8")).trim(), "hello");
+			await shared.cleanup?.();
+			await assert.rejects(() => fs.access(shared.cwd));
+
+			const cloned = await prepareWorkspace(repoDir, "swtest", "br-worker", "branch");
+			assert.equal(cloned.branch, "swarm/swtest/br-worker");
+			assert.equal((await fs.readFile(path.join(cloned.cwd, "README.md"), "utf8")).trim(), "hello");
+			await cloned.cleanup?.();
+			await assert.rejects(() => fs.access(cloned.cwd));
+		} finally {
+			await fs.rm(nonGitDir, { recursive: true, force: true }).catch(() => {});
+			await fs.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+		}
+	});
+});
+
