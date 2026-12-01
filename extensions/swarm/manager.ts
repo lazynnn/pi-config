@@ -1,4 +1,6 @@
 import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import {
 	createAgentSession,
 	DefaultResourceLoader,
@@ -14,6 +16,7 @@ import type {
 	SwarmAddOptions,
 	SwarmSnapshot,
 	WorkerInfo,
+	WorkerState,
 	WorkspaceMode,
 } from "./types.ts";
 import { type PreparedWorkspace, prepareWorkspace } from "./workspace.ts";
@@ -66,6 +69,10 @@ export interface WorkerSessionFactoryArgs {
 	customTools: ToolDefinition[];
 	systemPromptAppend: string;
 	forkFromSessionFile?: string;
+	/** Optional directory to persist this worker's session files under. */
+	sessionDir?: string;
+	/** Optional existing session file path to resume when reviving a stopped worker. */
+	resumeSessionFile?: string;
 	agentDir?: string;
 	modelRuntime?: ModelRuntime;
 }
@@ -81,6 +88,8 @@ export interface SwarmManagerOptions {
 	swarmId?: string;
 	/** Optional directory where swarm state is persisted (included in SwarmSnapshot). */
 	swarmDir?: string;
+	/** Alias for swarmDir. */
+	storageDir?: string;
 	/** Optional Pi agentDir passed to DefaultResourceLoader / createAgentSession. */
 	agentDir?: string;
 	/** Optional ModelRuntime passed to createAgentSession. */
@@ -99,6 +108,8 @@ export interface SwarmManagerOptions {
 	workspacePreparer?: typeof prepareWorkspace;
 	/** Maximum number of activity log entries retained per worker (default: 200). */
 	maxLogEntries?: number;
+	/** Initial lifecycle state of the coordinator (default: "waiting"). */
+	initialCoordinatorState?: WorkerState;
 }
 
 export type ChannelOperation = "create" | "list" | "subscribe" | "unsubscribe" | "archive";
@@ -117,13 +128,38 @@ export interface SwarmStatusResult {
 
 interface WorkerRecord {
 	info: WorkerInfo;
-	session: WorkerSession;
+	session?: WorkerSession;
+	sessionFile?: string;
+	brief?: string;
+	reviving?: Promise<void>;
 	unsubscribeSession?: () => void;
 	cleanup?: () => Promise<void>;
 	waitAbort?: AbortController;
 	pendingPrompt?: string;
 	log: WorkerActivityEntry[];
 	disposed: boolean;
+}
+
+interface PersistedWorkerEntry {
+	info: WorkerInfo;
+	sessionFile?: string;
+	brief?: string;
+}
+
+function messageAddressesWorker(msg: BoardMessage, info: WorkerInfo): boolean {
+	if (msg.agent === info.name) return false;
+	if (msg.mentions.includes(info.name) || msg.mentions.includes("all")) {
+		return true;
+	}
+	if (info.group && msg.mentions.includes(info.group)) {
+		return true;
+	}
+	if (msg.channelMentions.length > 0 && info.channels.length > 0) {
+		for (const ch of msg.channelMentions) {
+			if (info.channels.includes(ch)) return true;
+		}
+	}
+	return false;
 }
 
 const WORKER_NAME_REGEX = /^[a-z0-9][a-z0-9_-]{0,23}$/;
@@ -235,12 +271,28 @@ async function defaultSessionFactory(args: WorkerSessionFactoryArgs): Promise<Wo
 	await loader.reload();
 
 	let sessionManager: SessionManager;
-	if (args.forkFromSessionFile) {
+	if (args.resumeSessionFile && fs.existsSync(args.resumeSessionFile)) {
 		try {
-			sessionManager = SessionManager.forkFrom(args.forkFromSessionFile, args.cwd);
+			sessionManager = SessionManager.open(args.resumeSessionFile, args.sessionDir, args.cwd);
 		} catch {
-			sessionManager = SessionManager.inMemory(args.cwd);
+			sessionManager = args.sessionDir
+				? (fs.mkdirSync(args.sessionDir, { recursive: true }), SessionManager.create(args.cwd, args.sessionDir))
+				: SessionManager.inMemory(args.cwd);
 		}
+	} else if (args.forkFromSessionFile) {
+		try {
+			if (args.sessionDir) {
+				fs.mkdirSync(args.sessionDir, { recursive: true });
+			}
+			sessionManager = SessionManager.forkFrom(args.forkFromSessionFile, args.cwd, args.sessionDir);
+		} catch {
+			sessionManager = args.sessionDir
+				? (fs.mkdirSync(args.sessionDir, { recursive: true }), SessionManager.create(args.cwd, args.sessionDir))
+				: SessionManager.inMemory(args.cwd);
+		}
+	} else if (args.sessionDir) {
+		fs.mkdirSync(args.sessionDir, { recursive: true });
+		sessionManager = SessionManager.create(args.cwd, args.sessionDir);
 	} else {
 		sessionManager = SessionManager.inMemory(args.cwd);
 	}
@@ -275,6 +327,7 @@ export class SwarmManager {
 
 	private readonly workers = new Map<string, WorkerRecord>();
 	private readonly listeners = new Set<() => void>();
+	private coordinatorState: WorkerState = "waiting";
 	private unsubscribeBoard?: () => void;
 	private disposed = false;
 
@@ -282,7 +335,7 @@ export class SwarmManager {
 		this.board = options.board;
 		this.cwd = options.cwd;
 		this.swarmId = options.swarmId ?? crypto.randomBytes(4).toString("hex");
-		this.swarmDir = options.swarmDir;
+		this.swarmDir = options.swarmDir ?? options.storageDir;
 		this.agentDir = options.agentDir;
 		this.modelRuntime = options.modelRuntime;
 		this.modelRegistry = options.modelRegistry;
@@ -292,10 +345,22 @@ export class SwarmManager {
 		this.sessionFactory = options.sessionFactory ?? defaultSessionFactory;
 		this.workspacePreparer = options.workspacePreparer ?? prepareWorkspace;
 		this.maxLogEntries = options.maxLogEntries ?? DEFAULT_MAX_LOG_ENTRIES;
+		this.coordinatorState = options.initialCoordinatorState ?? "waiting";
 
-		this.unsubscribeBoard = this.board.subscribe(() => {
+		this.loadPersistedWorkers();
+
+		this.unsubscribeBoard = this.board.subscribe((event) => {
+			if (event.type === "message") {
+				this.maybeReviveStoppedWorkers(event.message);
+			}
 			this.emitChange();
 		});
+	}
+
+	public setCoordinatorState(state: WorkerState): void {
+		if (this.coordinatorState === state) return;
+		this.coordinatorState = state;
+		this.emitChange();
 	}
 
 	public setTitle(title: string): void {
@@ -421,7 +486,7 @@ export class SwarmManager {
 				if (!source) {
 					throw new Error(`Cannot fork from unknown member "${opts.fork}".`);
 				}
-				forkFromSessionFile = source.session.sessionFile;
+				forkFromSessionFile = source.session?.sessionFile ?? source.sessionFile;
 			}
 		}
 
@@ -469,6 +534,7 @@ export class SwarmManager {
 			});
 
 			const customTools = this.toolFactory ? this.toolFactory(spec.name, this) : [];
+			const sessionDir = this.swarmDir ? path.join(this.swarmDir, "sessions", spec.name) : undefined;
 
 			let session: WorkerSession;
 			try {
@@ -481,6 +547,7 @@ export class SwarmManager {
 					customTools,
 					systemPromptAppend,
 					forkFromSessionFile,
+					sessionDir,
 					agentDir: this.agentDir,
 					modelRuntime: this.modelRuntime,
 				});
@@ -509,6 +576,8 @@ export class SwarmManager {
 			const record: WorkerRecord = {
 				info,
 				session,
+				sessionFile: session.sessionFile,
+				brief: spec.brief,
 				cleanup: prepared.cleanup,
 				log: [],
 				disposed: false,
@@ -539,6 +608,7 @@ export class SwarmManager {
 			});
 			record.info.lastSeq = briefMessage.seq;
 
+			this.persistWorkers();
 			this.emitChange();
 			created.push(this.cloneWorkerInfo(record.info));
 
@@ -576,6 +646,7 @@ export class SwarmManager {
 			workers: this.getWorkers(),
 			plan: this.board.readPlan(),
 			swarmDir: this.swarmDir,
+			coordinatorState: this.coordinatorState,
 		};
 	}
 
@@ -618,7 +689,7 @@ export class SwarmManager {
 			resolvedModel = this.resolveModel(modelQuery);
 		} else if (callerName !== "coordinator") {
 			const callerRecord = this.workers.get(callerName);
-			resolvedModel = callerRecord?.session.model ?? this.getCoordinatorModel?.();
+			resolvedModel = callerRecord?.session?.model ?? this.getCoordinatorModel?.();
 		} else {
 			resolvedModel = this.getCoordinatorModel?.();
 		}
@@ -627,12 +698,15 @@ export class SwarmManager {
 			throw new Error("No target model specified and no default model available.");
 		}
 
-		await record.session.setModel(resolvedModel);
+		if (record.session) {
+			await record.session.setModel(resolvedModel);
+		}
 		record.info.model = formatModelRef(resolvedModel);
 		record.info.error = undefined;
 		record.info.lastActivity = nowIso();
 		const reasonSuffix = reason ? ` (${reason})` : "";
 		this.appendLog(record, "info", `Switched model to ${record.info.model} by ${callerName}${reasonSuffix}`);
+		this.persistWorkers();
 		this.emitChange();
 
 		// Prompt waiting worker to resume on the new model
@@ -687,11 +761,13 @@ export class SwarmManager {
 			record.unsubscribeSession?.();
 			record.unsubscribeSession = undefined;
 
-			if (!record.disposed) {
+			if (record.session && !record.disposed) {
 				record.disposed = true;
-				await record.session.abort().catch(() => {});
+				const sess = record.session;
+				record.session = undefined;
+				await sess.abort().catch(() => {});
 				try {
-					record.session.dispose();
+					sess.dispose();
 				} catch {
 					// Ignore dispose errors
 				}
@@ -707,6 +783,7 @@ export class SwarmManager {
 			killed.push(this.cloneWorkerInfo(record.info));
 		}
 
+		this.persistWorkers();
 		this.emitChange();
 		return killed;
 	}
@@ -726,6 +803,7 @@ export class SwarmManager {
 				const caller = this.workers.get(callerName);
 				if (caller && !caller.info.channels.includes(created.name)) {
 					caller.info.channels.push(created.name);
+					this.persistWorkers();
 				}
 				this.emitChange();
 				return created;
@@ -738,6 +816,7 @@ export class SwarmManager {
 				const worker = this.workers.get(member);
 				if (worker && !worker.info.channels.includes(updated.name)) {
 					worker.info.channels.push(updated.name);
+					this.persistWorkers();
 				}
 				this.emitChange();
 				return updated;
@@ -750,6 +829,7 @@ export class SwarmManager {
 				const worker = this.workers.get(member);
 				if (worker) {
 					worker.info.channels = worker.info.channels.filter((c) => c !== updated.name);
+					this.persistWorkers();
 				}
 				this.emitChange();
 				return updated;
@@ -790,29 +870,31 @@ export class SwarmManager {
 			record.unsubscribeSession?.();
 			record.unsubscribeSession = undefined;
 
+			// Sync latest sessionFile before tearing down in-memory session
+			if (record.session?.sessionFile) {
+				record.sessionFile = record.session.sessionFile;
+			}
+
+			// Mark active workers as stopped in memory (never killed, and preserve worktrees for resume)
 			if (record.info.state !== "killed") {
 				record.info.state = "stopped";
 				record.info.lastActivity = nowIso();
 			}
 
-			if (!record.disposed) {
+			if (record.session && !record.disposed) {
 				record.disposed = true;
+				const sess = record.session;
+				record.session = undefined;
 				cleanupTasks.push(
 					(async () => {
-						await record.session.abort().catch(() => {});
+						await sess.abort().catch(() => {});
 						try {
-							record.session.dispose();
+							sess.dispose();
 						} catch {
 							// Ignore dispose errors
 						}
 					})(),
 				);
-			}
-
-			if (record.cleanup) {
-				const fn = record.cleanup;
-				record.cleanup = undefined;
-				cleanupTasks.push(fn().catch(() => {}));
 			}
 		}
 
@@ -821,10 +903,199 @@ export class SwarmManager {
 		this.listeners.clear();
 	}
 
-	private async runWorkerLoop(record: WorkerRecord, initialPrompt: string): Promise<void> {
+	private getWorkersFilePath(): string | undefined {
+		if (!this.swarmDir) return undefined;
+		return path.join(this.swarmDir, "workers.json");
+	}
+
+	private persistWorkers(): void {
+		const filePath = this.getWorkersFilePath();
+		if (!filePath || !this.swarmDir) return;
+		try {
+			fs.mkdirSync(this.swarmDir, { recursive: true });
+			const entries: PersistedWorkerEntry[] = [];
+			for (const record of this.workers.values()) {
+				const sessionFile = record.session?.sessionFile ?? record.sessionFile;
+				record.sessionFile = sessionFile;
+				entries.push({
+					info: this.cloneWorkerInfo(record.info),
+					sessionFile,
+					brief: record.brief,
+				});
+			}
+			const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+			fs.writeFileSync(tmpPath, `${JSON.stringify(entries, null, 2)}\n`, "utf8");
+			fs.renameSync(tmpPath, filePath);
+		} catch {
+			// Best-effort persistence; do not crash swarm operations on disk error
+		}
+	}
+
+	private loadPersistedWorkers(): void {
+		const filePath = this.getWorkersFilePath();
+		if (!filePath || !fs.existsSync(filePath)) return;
+		try {
+			const raw = fs.readFileSync(filePath, "utf8");
+			const parsed = JSON.parse(raw);
+			if (!Array.isArray(parsed)) return;
+
+			for (const item of parsed) {
+				const entry = item as Partial<PersistedWorkerEntry>;
+				if (!entry || !entry.info || typeof entry.info.name !== "string" || !entry.info.name) {
+					continue;
+				}
+				if (this.workers.has(entry.info.name)) continue;
+
+				const restoredState: WorkerState = entry.info.state === "killed" ? "killed" : "waiting";
+				const info: WorkerInfo = {
+					...entry.info,
+					channels: Array.isArray(entry.info.channels) ? [...entry.info.channels] : [],
+					state: restoredState,
+				};
+
+				const record: WorkerRecord = {
+					info,
+					session: undefined,
+					sessionFile: typeof entry.sessionFile === "string" ? entry.sessionFile : undefined,
+					brief: typeof entry.brief === "string" ? entry.brief : undefined,
+					log: [],
+					disposed: false,
+				};
+
+				if (restoredState === "waiting") {
+					this.appendLog(record, "info", "Restored as waiting from previous session (will auto-revive on @mention)");
+				}
+				this.workers.set(info.name, record);
+			}
+		} catch {
+			// Ignore malformed or unreadable workers.json
+		}
+	}
+
+	private maybeReviveStoppedWorkers(msg: BoardMessage): void {
+		if (this.disposed) return;
+		for (const record of this.workers.values()) {
+			if (
+				(record.info.state === "waiting" || record.info.state === "stopped") &&
+				!record.session &&
+				!record.reviving &&
+				messageAddressesWorker(msg, record.info)
+			) {
+				void this.reviveWorker(record);
+			}
+		}
+	}
+
+	private async reviveWorker(record: WorkerRecord): Promise<void> {
+		if (this.disposed || record.info.state === "killed" || record.session || record.reviving) {
+			return;
+		}
+
+		const reviveTask = (async () => {
+			let resolvedModel: ModelLike | undefined;
+			if (record.info.model && record.info.model !== "default") {
+				try {
+					resolvedModel = this.resolveModel(record.info.model);
+				} catch {
+					resolvedModel = this.getCoordinatorModel?.();
+				}
+			} else {
+				resolvedModel = this.getCoordinatorModel?.();
+			}
+
+			const workerCwd = record.info.workspacePath || this.cwd;
+			const systemPromptAppend = buildWorkerSystemPrompt({
+				workerName: record.info.name,
+				group: record.info.group,
+				owner: record.info.owner,
+				workspaceMode: record.info.workspaceMode,
+				workspacePath: workerCwd,
+				branch: record.info.branch,
+				channels: [...record.info.channels],
+			});
+			const customTools = this.toolFactory ? this.toolFactory(record.info.name, this) : [];
+			const sessionDir = this.swarmDir ? path.join(this.swarmDir, "sessions", record.info.name) : undefined;
+
+			let session: WorkerSession;
+			try {
+				session = await this.sessionFactory({
+					workerName: record.info.name,
+					group: record.info.group,
+					role: record.info.role,
+					cwd: workerCwd,
+					model: resolvedModel,
+					customTools,
+					systemPromptAppend,
+					sessionDir,
+					resumeSessionFile: record.sessionFile,
+					agentDir: this.agentDir,
+					modelRuntime: this.modelRuntime,
+				});
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				record.info.error = `Revive failed: ${msg}`;
+				this.appendLog(record, "error", record.info.error);
+				this.emitChange();
+				return;
+			}
+
+			if (this.disposed || record.info.state === "killed") {
+				try {
+					session.dispose();
+				} catch {
+					// Ignore dispose errors
+				}
+				return;
+			}
+
+			record.session = session;
+			record.disposed = false;
+			record.sessionFile = session.sessionFile ?? record.sessionFile;
+			record.info.error = undefined;
+			record.info.state = "working";
+			record.info.lastActivity = nowIso();
+			record.unsubscribeSession = session.subscribe((event) => {
+				this.handleSessionEvent(record, event);
+			});
+			this.appendLog(record, "info", "Revived from stopped state");
+
+			// Gather unread messages since lastSeq
+			const unread = this.board
+				.read({ since: record.info.lastSeq, limit: 100, channel: "*" })
+				.messages.filter(
+					(m) =>
+						m.agent !== record.info.name &&
+						(m.channel === "main" ||
+							record.info.channels.includes(m.channel) ||
+							messageAddressesWorker(m, record.info)),
+				);
+
+			if (unread.length > 0) {
+				const maxSeq = unread.reduce((acc, m) => (m.seq > acc ? m.seq : acc), record.info.lastSeq);
+				record.info.lastSeq = Math.max(record.info.lastSeq, maxSeq);
+			}
+
+			this.persistWorkers();
+			this.emitChange();
+
+			const initialPrompt = unread.length > 0 ? formatBoardMessagesForPrompt(unread) : undefined;
+			void this.runWorkerLoop(record, initialPrompt);
+		})();
+
+		record.reviving = reviveTask;
+		try {
+			await reviveTask;
+		} finally {
+			if (record.reviving === reviveTask) {
+				record.reviving = undefined;
+			}
+		}
+	}
+
+	private async runWorkerLoop(record: WorkerRecord, initialPrompt?: string): Promise<void> {
 		let nextPrompt: string | undefined = initialPrompt;
 
-		while (!this.disposed && record.info.state !== "killed") {
+		while (!this.disposed && record.info.state !== "killed" && record.session) {
 			if (nextPrompt !== undefined) {
 				const promptToRun = nextPrompt;
 				nextPrompt = undefined;
@@ -840,6 +1111,11 @@ export class SwarmManager {
 					const msg = err instanceof Error ? err.message : String(err);
 					record.info.error = msg;
 					this.appendLog(record, "error", `Turn failed: ${msg}`);
+				}
+
+				if (record.session?.sessionFile && record.session.sessionFile !== record.sessionFile) {
+					record.sessionFile = record.session.sessionFile;
+					this.persistWorkers();
 				}
 
 				if (this.disposed || record.info.state === "killed") break;
@@ -900,6 +1176,7 @@ export class SwarmManager {
 					record.info.lastSeq,
 				);
 				record.info.lastSeq = Math.max(record.info.lastSeq, waitResult.head, maxMsgSeq);
+				this.persistWorkers();
 				nextPrompt = formatBoardMessagesForPrompt(waitResult.messages);
 			}
 		}

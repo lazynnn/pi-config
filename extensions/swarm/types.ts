@@ -178,4 +178,6 @@ export interface SwarmSnapshot {
 	plan: SwarmPlan | null;
 	/** Directory where swarm state (board, channels, plan) is stored, if persisted. */
 	swarmDir?: string;
+	/** Current lifecycle state of the coordinator (defaults to "waiting"). */
+	coordinatorState?: WorkerState;
 }

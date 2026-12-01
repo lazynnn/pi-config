@@ -11,6 +11,9 @@ import type {
 	ChannelInfo,
 	ReadBoardOptions,
 	SwarmPlan,
+	SwarmPlanTask,
+	SwarmPlanTaskStatus,
+	SwarmPlanThread,
 	WaitBoardOptions,
 } from "./types.ts";
 
@@ -75,6 +78,124 @@ const CHANNEL_MENTION_RE = /(?:^|[^a-zA-Z0-9_])@#([a-z0-9][a-z0-9_-]*)/g;
 
 const DEFAULT_CHANNEL = "main";
 const DEFAULT_LIMIT = 20;
+
+const VALID_TASK_STATUSES = new Set<SwarmPlanTaskStatus>([
+	"pending",
+	"in_progress",
+	"done",
+	"blocked",
+	"failed",
+]);
+
+const VALID_THREAD_STATUSES = new Set<NonNullable<SwarmPlanThread["status"]>>([
+	"open",
+	"resolved",
+	"blocked",
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function normalizePlanTask(raw: unknown, idx: number): SwarmPlanTask | null {
+	if (!isPlainObject(raw)) {
+		return null;
+	}
+	const obj = raw;
+	const id =
+		typeof obj.id === "string" && obj.id.trim().length > 0
+			? obj.id
+			: `task-${idx + 1}`;
+	const title =
+		typeof obj.title === "string" && obj.title.trim().length > 0
+			? obj.title
+			: "Untitled task";
+	const status: SwarmPlanTaskStatus =
+		typeof obj.status === "string" &&
+		VALID_TASK_STATUSES.has(obj.status as SwarmPlanTaskStatus)
+			? (obj.status as SwarmPlanTaskStatus)
+			: "pending";
+
+	const task: SwarmPlanTask = { id, title, status };
+	if (typeof obj.owner === "string" && obj.owner.trim().length > 0) {
+		task.owner = obj.owner;
+	}
+	if (typeof obj.notes === "string") {
+		task.notes = obj.notes;
+	}
+	return task;
+}
+
+function normalizePlanThread(raw: unknown): SwarmPlanThread | null {
+	if (!isPlainObject(raw)) {
+		return null;
+	}
+	const obj = raw;
+	const title =
+		typeof obj.title === "string" && obj.title.trim().length > 0
+			? obj.title
+			: typeof obj.topic === "string" && obj.topic.trim().length > 0
+				? obj.topic
+				: "Untitled thread";
+
+	const thread: SwarmPlanThread & {
+		goal?: string;
+		tasks?: string[] | SwarmPlanTask[];
+	} = { title };
+	if (typeof obj.id === "string" && obj.id.trim().length > 0) {
+		thread.id = obj.id;
+	}
+	if (typeof obj.goal === "string") {
+		thread.goal = obj.goal;
+	}
+	if (typeof obj.channel === "string" && obj.channel.trim().length > 0) {
+		thread.channel = obj.channel;
+	}
+	if (typeof obj.summary === "string") {
+		thread.summary = obj.summary;
+	}
+	if (
+		typeof obj.status === "string" &&
+		VALID_THREAD_STATUSES.has(
+			obj.status as NonNullable<SwarmPlanThread["status"]>,
+		)
+	) {
+		thread.status = obj.status as NonNullable<SwarmPlanThread["status"]>;
+	}
+	if (Array.isArray(obj.participants)) {
+		thread.participants = obj.participants.filter(
+			(p): p is string => typeof p === "string" && p.trim().length > 0,
+		);
+	}
+	if (Array.isArray(obj.tasks)) {
+		const hasTaskObjects = obj.tasks.some((entry) => isPlainObject(entry));
+		if (!hasTaskObjects) {
+			thread.tasks = obj.tasks.filter(
+				(entry): entry is string =>
+					typeof entry === "string" && entry.trim().length > 0,
+			);
+		} else {
+			const normalizedTasks: SwarmPlanTask[] = [];
+			for (let i = 0; i < obj.tasks.length; i++) {
+				const entry = obj.tasks[i];
+				if (typeof entry === "string" && entry.trim().length > 0) {
+					normalizedTasks.push({
+						id: `task-${i + 1}`,
+						title: entry,
+						status: "pending",
+					});
+				} else {
+					const task = normalizePlanTask(entry, i);
+					if (task) {
+						normalizedTasks.push(task);
+					}
+				}
+			}
+			thread.tasks = normalizedTasks;
+		}
+	}
+	return thread;
+}
 
 function normalizeChannelName(name: string): string {
 	const trimmed = name.trim();
@@ -152,7 +273,7 @@ export class SwarmBoard {
 			? path.join(options.storageDir, "board.jsonl")
 			: undefined;
 		this.now = options.now ?? (() => new Date().toISOString());
-		this.title = options.title ?? "";
+		this.title = typeof options.title === "string" ? options.title : "";
 
 		this.ensureMainChannel();
 		if (this.boardFile && fs.existsSync(this.boardFile)) {
@@ -204,8 +325,30 @@ export class SwarmBoard {
 			switch (record.type) {
 				case "message": {
 					const msg = record.message;
-					if (msg && typeof msg.seq === "number") {
-						this.messages.push(cloneMessage(msg));
+					if (
+						msg &&
+						typeof msg === "object" &&
+						typeof msg.seq === "number" &&
+						typeof msg.agent === "string" &&
+						typeof msg.channel === "string" &&
+						typeof msg.text === "string"
+					) {
+						this.messages.push({
+							seq: msg.seq,
+							agent: msg.agent,
+							channel: normalizeChannelName(msg.channel),
+							text: msg.text,
+							time: typeof msg.time === "string" ? msg.time : "",
+							mentions: Array.isArray(msg.mentions)
+								? msg.mentions.filter((m): m is string => typeof m === "string")
+								: [],
+							channelMentions: Array.isArray(msg.channelMentions)
+								? msg.channelMentions.filter(
+										(c): c is string => typeof c === "string",
+									)
+								: [],
+							...(msg.kind ? { kind: msg.kind } : {}),
+						});
 						if (msg.seq > this.head) {
 							this.head = msg.seq;
 						}
@@ -214,43 +357,56 @@ export class SwarmBoard {
 				}
 				case "channel_create": {
 					const ch = record.channel;
-					if (ch && typeof ch.name === "string") {
+					if (ch && typeof ch === "object" && typeof ch.name === "string") {
 						const name = normalizeChannelName(ch.name);
 						this.channels.set(name, {
-							...cloneChannel(ch),
 							name,
+							topic: typeof ch.topic === "string" ? ch.topic : "",
+							createdBy: typeof ch.createdBy === "string" ? ch.createdBy : "",
+							createdAt: typeof ch.createdAt === "string" ? ch.createdAt : "",
 							archived: name === DEFAULT_CHANNEL ? false : Boolean(ch.archived),
+							subscribers: Array.isArray(ch.subscribers)
+								? ch.subscribers.filter(
+										(s): s is string => typeof s === "string",
+									)
+								: [],
 						});
 					}
 					break;
 				}
 				case "channel_sub": {
-					const ch = this.channels.get(normalizeChannelName(record.channel));
-					if (ch && record.member && !ch.subscribers.includes(record.member)) {
-						ch.subscribers.push(record.member);
+					if (typeof record.channel === "string" && typeof record.member === "string") {
+						const ch = this.channels.get(normalizeChannelName(record.channel));
+						if (ch && record.member && !ch.subscribers.includes(record.member)) {
+							ch.subscribers.push(record.member);
+						}
 					}
 					break;
 				}
 				case "channel_unsub": {
-					const ch = this.channels.get(normalizeChannelName(record.channel));
-					if (ch && record.member) {
-						ch.subscribers = ch.subscribers.filter((m) => m !== record.member);
+					if (typeof record.channel === "string" && typeof record.member === "string") {
+						const ch = this.channels.get(normalizeChannelName(record.channel));
+						if (ch && record.member) {
+							ch.subscribers = ch.subscribers.filter((m) => m !== record.member);
+						}
 					}
 					break;
 				}
 				case "channel_archive": {
-					const name = normalizeChannelName(record.channel);
-					if (name !== DEFAULT_CHANNEL) {
-						const ch = this.channels.get(name);
-						if (ch) {
-							ch.archived = true;
+					if (typeof record.channel === "string") {
+						const name = normalizeChannelName(record.channel);
+						if (name !== DEFAULT_CHANNEL) {
+							const ch = this.channels.get(name);
+							if (ch) {
+								ch.archived = true;
+							}
 						}
 					}
 					break;
 				}
 				case "title": {
-					if (typeof record.title === "string") {
-						this.title = record.title;
+					if (typeof record.title === "string" && record.title.trim().length > 0) {
+						this.title = record.title.trim();
 					}
 					break;
 				}
@@ -265,7 +421,10 @@ export class SwarmBoard {
 	}
 
 	/**
-	 * Safely read and parse `plan.json` from `storageDir`.
+	 * Safely read, validate, and normalize `plan.json` from `storageDir`.
+	 * Supports both the canonical `plan.json` shape (`goal: { title, line }`,
+	 * `tasks: Record<string, string>`, `threads: [{ id, title, goal, tasks: string[] }]`)
+	 * and legacy `SwarmPlan` shape (`goal: string`, `tasks: SwarmPlanTask[]`, `threads`).
 	 * Returns `null` if in-memory mode, missing, unreadable, or invalid JSON.
 	 */
 	readPlan(): SwarmPlan | null {
@@ -275,16 +434,73 @@ export class SwarmBoard {
 		try {
 			const raw = fs.readFileSync(planPath, "utf8");
 			const parsed: unknown = JSON.parse(raw);
-			if (
-				!parsed ||
-				typeof parsed !== "object" ||
-				typeof (parsed as SwarmPlan).goal !== "string" ||
-				!Array.isArray((parsed as SwarmPlan).tasks) ||
-				!Array.isArray((parsed as SwarmPlan).threads)
-			) {
+			if (!isPlainObject(parsed)) {
 				return null;
 			}
-			return parsed as SwarmPlan;
+
+			// Validate & normalize `goal` (string or canonical `{ title, line? }`)
+			let goal: string | { title: string; line?: string };
+			if (typeof parsed.goal === "string") {
+				goal = parsed.goal;
+			} else if (
+				isPlainObject(parsed.goal) &&
+				typeof parsed.goal.title === "string" &&
+				parsed.goal.title.trim().length > 0
+			) {
+				goal = {
+					title: parsed.goal.title,
+					...(typeof parsed.goal.line === "string"
+						? { line: parsed.goal.line }
+						: {}),
+				};
+			} else {
+				return null;
+			}
+
+			if (!Array.isArray(parsed.threads)) {
+				return null;
+			}
+
+			// Validate & normalize `tasks` (legacy `SwarmPlanTask[]` or canonical `Record<string, string>`)
+			let tasks: SwarmPlanTask[] | Record<string, string>;
+			if (Array.isArray(parsed.tasks)) {
+				const normalizedTasks: SwarmPlanTask[] = [];
+				for (let i = 0; i < parsed.tasks.length; i++) {
+					const normalized = normalizePlanTask(parsed.tasks[i], i);
+					if (normalized) {
+						normalizedTasks.push(normalized);
+					}
+				}
+				tasks = normalizedTasks;
+			} else if (isPlainObject(parsed.tasks)) {
+				const normalizedMap: Record<string, string> = {};
+				for (const [key, val] of Object.entries(parsed.tasks)) {
+					if (key.trim().length > 0 && typeof val === "string") {
+						normalizedMap[key] = val;
+					}
+				}
+				tasks = normalizedMap;
+			} else {
+				return null;
+			}
+
+			const threads: SwarmPlanThread[] = [];
+			for (const entry of parsed.threads) {
+				const normalized = normalizePlanThread(entry);
+				if (normalized) {
+					threads.push(normalized);
+				}
+			}
+
+			const plan = {
+				goal,
+				tasks,
+				threads,
+				...(typeof parsed.updatedAt === "string"
+					? { updatedAt: parsed.updatedAt }
+					: {}),
+			};
+			return plan as unknown as SwarmPlan;
 		} catch {
 			return null;
 		}
@@ -512,9 +728,13 @@ export class SwarmBoard {
 	}
 
 	setTitle(title: string): void {
-		this.title = title;
-		this.appendRecord({ type: "title", title });
-		this.emit({ type: "title_changed", title });
+		if (typeof title !== "string" || title.trim().length === 0) {
+			throw new Error("Title must be a non-empty string");
+		}
+		const trimmed = title.trim();
+		this.title = trimmed;
+		this.appendRecord({ type: "title", title: trimmed });
+		this.emit({ type: "title_changed", title: trimmed });
 	}
 
 	getMessages(): BoardMessage[] {

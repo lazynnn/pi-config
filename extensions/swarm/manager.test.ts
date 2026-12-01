@@ -319,74 +319,169 @@ describe("SwarmManager", () => {
 	});
 
 	it("returns accurate getSnapshot(), captures worker activity logs, and cleans up in disposeAll()", async () => {
-		const board = new SwarmBoard({ title: "Initial" });
-		const sessions = new Map<string, MockWorkerSession>();
-		const cleanedUp: string[] = [];
+		const swarmDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-swarm-state-"));
+		try {
+			const board = new SwarmBoard({ title: "Initial" });
+			const sessions = new Map<string, MockWorkerSession>();
+			const cleanedUp: string[] = [];
 
-		const manager = new SwarmManager({
-			board,
-			cwd: "/tmp/repo",
-			swarmDir: "/tmp/swarm-state",
-			modelRegistry: createMockRegistry(),
-			sessionFactory: async (args) => {
-				const s = new MockWorkerSession(args);
-				sessions.set(args.workerName, s);
-				return s;
-			},
-			workspacePreparer: async (_repoCwd, _swarmId, workerName, mode) => ({
-				cwd: `/tmp/ws/${workerName}`,
-				branch: mode === "inherit" ? undefined : `swarm/test/${workerName}`,
-				cleanup: async () => {
-					cleanedUp.push(workerName);
+			const manager = new SwarmManager({
+				board,
+				cwd: "/tmp/repo",
+				swarmDir,
+				modelRegistry: createMockRegistry(),
+				sessionFactory: async (args) => {
+					const s = new MockWorkerSession(args);
+					sessions.set(args.workerName, s);
+					return s;
 				},
-			}),
-		});
+				workspacePreparer: async (_repoCwd, _swarmId, workerName, mode) => ({
+					cwd: `/tmp/ws/${workerName}`,
+					branch: mode === "inherit" ? undefined : `swarm/test/${workerName}`,
+					cleanup: async () => {
+						cleanedUp.push(workerName);
+					},
+				}),
+			});
 
-		let changeCount = 0;
-		const unsub = manager.subscribe(() => {
-			changeCount++;
-		});
+			let changeCount = 0;
+			const unsub = manager.subscribe(() => {
+				changeCount++;
+			});
 
-		manager.setTitle("Feature Swarm");
-		manager.channelOp("create", { channel: "backend", topic: "API work" }, "coordinator");
+			manager.setTitle("Feature Swarm");
+			manager.channelOp("create", { channel: "backend", topic: "API work" }, "coordinator");
 
-		await manager.addWorker(
-			{ name: "coder", brief: "Build endpoint", workspace: "share", channels: ["backend"] },
-			"coordinator",
-		);
-		await waitForCondition(() => manager.getWorker("coder")?.state === "waiting");
+			await manager.addWorker(
+				{ name: "coder", brief: "Build endpoint", workspace: "share", channels: ["backend"] },
+				"coordinator",
+			);
+			await waitForCondition(() => manager.getWorker("coder")?.state === "waiting");
 
-		// Emit session tool & message events to verify activity log capture
-		const session = sessions.get("coder")!;
-		session.emit({ type: "tool_execution_start", toolName: "bash", args: { command: "ls" } });
-		session.emit({ type: "tool_execution_end", toolName: "bash", isError: false, durationMs: 42 });
-		session.emit({
-			type: "message_end",
-			message: { role: "assistant", content: [{ type: "text", text: "Endpoint implemented." }] },
-		});
+			// Emit session tool & message events to verify activity log capture
+			const session = sessions.get("coder")!;
+			session.emit({ type: "tool_execution_start", toolName: "bash", args: { command: "ls" } });
+			session.emit({ type: "tool_execution_end", toolName: "bash", isError: false, durationMs: 42 });
+			session.emit({
+				type: "message_end",
+				message: { role: "assistant", content: [{ type: "text", text: "Endpoint implemented." }] },
+			});
 
-		const log = manager.getWorkerLog("coder");
-		assert.ok(log.some((e) => e.kind === "tool" && e.text.includes("▶ bash")));
-		assert.ok(log.some((e) => e.kind === "tool" && e.text.includes("✓ bash (42ms)")));
-		assert.ok(log.some((e) => e.kind === "message" && e.text.includes("Endpoint implemented.")));
+			const log = manager.getWorkerLog("coder");
+			assert.ok(log.some((e) => e.kind === "tool" && e.text.includes("▶ bash")));
+			assert.ok(log.some((e) => e.kind === "tool" && e.text.includes("✓ bash (42ms)")));
+			assert.ok(log.some((e) => e.kind === "message" && e.text.includes("Endpoint implemented.")));
 
-		const snap = manager.getSnapshot();
-		assert.equal(snap.title, "Feature Swarm");
-		assert.equal(snap.swarmDir, "/tmp/swarm-state");
-		assert.ok(snap.head >= 1);
-		assert.ok(snap.channels.some((c) => c.name === "backend"));
-		assert.equal(snap.workers.length, 1);
-		assert.equal(snap.workers[0].name, "coder");
-		assert.equal(snap.workers[0].branch, "swarm/test/coder");
-		assert.deepEqual(snap.workers[0].channels, ["backend"]);
-		assert.ok(changeCount > 0);
+			const snap = manager.getSnapshot();
+			assert.equal(snap.title, "Feature Swarm");
+			assert.equal(snap.swarmDir, swarmDir);
+			assert.ok(snap.head >= 1);
+			assert.ok(snap.channels.some((c) => c.name === "backend"));
+			assert.equal(snap.workers.length, 1);
+			assert.equal(snap.workers[0].name, "coder");
+			assert.equal(snap.workers[0].branch, "swarm/test/coder");
+			assert.deepEqual(snap.workers[0].channels, ["backend"]);
+			assert.ok(changeCount > 0);
 
-		unsub();
-		await manager.disposeAll();
+			unsub();
+			await manager.disposeAll();
 
-		assert.equal(session.disposed, true);
-		assert.deepEqual(cleanedUp, ["coder"]);
-		assert.equal(manager.getWorker("coder")?.state, "stopped");
+			// disposeAll() disposes live sessions and marks non-killed workers stopped,
+			// while preserving their worktrees for session resume.
+			assert.equal(session.disposed, true);
+			assert.deepEqual(cleanedUp, []);
+			assert.equal(manager.getWorker("coder")?.state, "stopped");
+		} finally {
+			await fs.rm(swarmDir, { recursive: true, force: true }).catch(() => {});
+		}
+	});
+
+	it("persists workers to workers.json across disposeAll() and auto-revives stopped workers on @mention", async () => {
+		const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-swarm-persist-"));
+		try {
+			const cleanedUp: string[] = [];
+			const board1 = new SwarmBoard({ storageDir, title: "Persistent Swarm" });
+			const sessions1 = new Map<string, MockWorkerSession>();
+
+			const mgr1 = new SwarmManager({
+				board: board1,
+				cwd: "/tmp/repo",
+				swarmDir: storageDir,
+				modelRegistry: createMockRegistry(),
+				getCoordinatorModel: () => ({ provider: "anthropic", id: "claude-sonnet-4" }),
+				sessionFactory: async (args) => {
+					const s = new MockWorkerSession(args);
+					sessions1.set(args.workerName, s);
+					return s;
+				},
+				workspacePreparer: async (_repoCwd, _swarmId, workerName, mode) => ({
+					cwd: `/tmp/ws/${workerName}`,
+					branch: mode === "inherit" ? undefined : `swarm/test/${workerName}`,
+					cleanup: async () => {
+						cleanedUp.push(workerName);
+					},
+				}),
+			});
+
+			await mgr1.addWorker({ name: "alice", brief: "Work on backend", workspace: "share" }, "coordinator");
+			await mgr1.addWorker({ name: "bob", brief: "Temporary task", workspace: "share" }, "coordinator");
+			await waitForCondition(
+				() => mgr1.getWorker("alice")?.state === "waiting" && mgr1.getWorker("bob")?.state === "waiting",
+			);
+
+			// Explicitly kill bob -> cleanup runs, marked killed in workers.json
+			await mgr1.killWorker("bob", "coordinator");
+			assert.deepEqual(cleanedUp, ["bob"]);
+			assert.equal(mgr1.getWorker("bob")?.state, "killed");
+
+			// Simulate Pi shutdown -> disposeAll() preserves alice's worktree and non-killed status on disk
+			await mgr1.disposeAll();
+			assert.deepEqual(cleanedUp, ["bob"]);
+			assert.equal(sessions1.get("alice")!.disposed, true);
+
+			// Simulate Pi resume on the same storageDir
+			const board2 = new SwarmBoard({ storageDir });
+			const revivedSessions: MockWorkerSession[] = [];
+			const mgr2 = new SwarmManager({
+				board: board2,
+				cwd: "/tmp/repo",
+				swarmDir: storageDir,
+				modelRegistry: createMockRegistry(),
+				getCoordinatorModel: () => ({ provider: "anthropic", id: "claude-sonnet-4" }),
+				sessionFactory: async (args) => {
+					const s = new MockWorkerSession(args);
+					revivedSessions.push(s);
+					return s;
+				},
+			});
+
+			// Non-killed worker reloads as "waiting" (zero sessions created on startup); killed stays "killed"
+			assert.equal(revivedSessions.length, 0);
+			assert.equal(mgr2.getWorker("alice")?.state, "waiting");
+			assert.equal(mgr2.getWorker("bob")?.state, "killed");
+			// Killed worker name remains reserved after reload
+			await assert.rejects(() => mgr2.addWorker({ name: "bob", brief: "Reuse" }), /already in use/);
+
+			// Posting @alice auto-revives alice, passes resumeSessionFile, and delivers the new message
+			board2.post({ agent: "coordinator", text: "@alice please resume work" });
+			board2.post({ agent: "coordinator", text: "@alice second ping while reviving" });
+
+			await waitForCondition(
+				() => revivedSessions.length === 1 && revivedSessions[0].prompts.length >= 1,
+			);
+			await waitForCondition(() => mgr2.getWorker("alice")?.state === "waiting");
+
+			// Guarded against double-revival
+			assert.equal(revivedSessions.length, 1);
+			assert.equal(revivedSessions[0].args.resumeSessionFile, "/tmp/mock-session-alice.jsonl");
+			const allPrompts = revivedSessions[0].prompts.join("\n");
+			assert.match(allPrompts, /please resume work/);
+			assert.match(allPrompts, /second ping while reviving/);
+
+			await mgr2.disposeAll();
+		} finally {
+			await fs.rm(storageDir, { recursive: true, force: true }).catch(() => {});
+		}
 	});
 
 	it("supports fork, listModels, and channelOp subscribe/unsubscribe/archive", async () => {
@@ -423,6 +518,50 @@ describe("SwarmManager", () => {
 		assert.equal((archived as { archived: boolean }).archived, true);
 
 		await manager.disposeAll();
+	});
+
+	it("tracks coordinatorState with default waiting, initialCoordinatorState, and setCoordinatorState change events", async () => {
+		const board = new SwarmBoard();
+		const manager = new SwarmManager({
+			board,
+			cwd: "/tmp/repo",
+			sessionFactory: async (args) => new MockWorkerSession(args),
+		});
+
+		assert.equal(manager.getSnapshot().coordinatorState, "waiting");
+
+		let changes = 0;
+		const unsub = manager.subscribe(() => {
+			changes++;
+		});
+
+		// Setting same state is a no-op
+		manager.setCoordinatorState("waiting");
+		assert.equal(changes, 0);
+
+		manager.setCoordinatorState("working");
+		assert.equal(manager.getSnapshot().coordinatorState, "working");
+		assert.equal(changes, 1);
+
+		manager.setCoordinatorState("working");
+		assert.equal(changes, 1);
+
+		manager.setCoordinatorState("waiting");
+		assert.equal(manager.getSnapshot().coordinatorState, "waiting");
+		assert.equal(changes, 2);
+
+		unsub();
+		await manager.disposeAll();
+
+		// Also verify initialCoordinatorState option
+		const busyManager = new SwarmManager({
+			board: new SwarmBoard(),
+			cwd: "/tmp/repo",
+			initialCoordinatorState: "working",
+			sessionFactory: async (args) => new MockWorkerSession(args),
+		});
+		assert.equal(busyManager.getSnapshot().coordinatorState, "working");
+		await busyManager.disposeAll();
 	});
 });
 

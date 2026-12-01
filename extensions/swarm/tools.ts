@@ -23,6 +23,172 @@ function errorResult(err: unknown): AgentToolResult<ToolJsonDetails> {
 	};
 }
 
+const SWARM_ACTIONS = [
+	"title",
+	"add",
+	"status",
+	"models",
+	"model",
+	"kill",
+	"channel",
+] as const;
+
+const WORKSPACE_MODES = ["inherit", "share", "branch"] as const;
+
+const CHANNEL_OPS = [
+	"create",
+	"list",
+	"subscribe",
+	"unsubscribe",
+	"archive",
+] as const;
+
+function asRecord(params: unknown): Record<string, unknown> {
+	if (!params || typeof params !== "object" || Array.isArray(params)) {
+		throw new Error("Tool parameters must be a JSON object.");
+	}
+	return params as Record<string, unknown>;
+}
+
+function requireNonEmptyString(
+	value: unknown,
+	field: string,
+	opts: { trim?: boolean } = {},
+): string {
+	if (typeof value !== "string") {
+		throw new Error(`Parameter "${field}" must be a non-empty string.`);
+	}
+	const trimmed = value.trim();
+	if (trimmed.length === 0) {
+		throw new Error(`Parameter "${field}" must be a non-empty string.`);
+	}
+	return opts.trim ? trimmed : value;
+}
+
+function optionalString(
+	value: unknown,
+	field: string,
+	opts: { allowEmpty?: boolean; trim?: boolean } = {},
+): string | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "string") {
+		throw new Error(`Parameter "${field}" must be a string.`);
+	}
+	const trimmed = value.trim();
+	if (!opts.allowEmpty && trimmed.length === 0) {
+		throw new Error(`Parameter "${field}" must be a non-empty string.`);
+	}
+	return opts.trim ? trimmed : value;
+}
+
+function optionalBoolean(value: unknown, field: string): boolean | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "boolean") {
+		throw new Error(`Parameter "${field}" must be a boolean.`);
+	}
+	return value;
+}
+
+function optionalFiniteNumber(
+	value: unknown,
+	field: string,
+	opts: { integer?: boolean; min?: number } = {},
+): number | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "number" || !Number.isFinite(value)) {
+		throw new Error(`Parameter "${field}" must be a finite number.`);
+	}
+	if (opts.integer && !Number.isInteger(value)) {
+		throw new Error(`Parameter "${field}" must be an integer.`);
+	}
+	if (opts.min !== undefined && value < opts.min) {
+		throw new Error(`Parameter "${field}" must be >= ${opts.min}.`);
+	}
+	return value;
+}
+
+function requireFiniteNumber(
+	value: unknown,
+	field: string,
+	opts: { integer?: boolean; min?: number } = {},
+): number {
+	if (value === undefined) {
+		throw new Error(`Parameter "${field}" is required and must be a finite number.`);
+	}
+	return optionalFiniteNumber(value, field, opts) as number;
+}
+
+function optionalStringArray(
+	value: unknown,
+	field: string,
+	opts: { nonEmptyItems?: boolean } = {},
+): string[] | undefined {
+	if (value === undefined) return undefined;
+	if (!Array.isArray(value)) {
+		throw new Error(`Parameter "${field}" must be an array of strings.`);
+	}
+	for (let i = 0; i < value.length; i++) {
+		const item = value[i];
+		if (typeof item !== "string") {
+			throw new Error(
+				`Parameter "${field}[${i}]" must be a string.`,
+			);
+		}
+		if (opts.nonEmptyItems && item.trim().length === 0) {
+			throw new Error(
+				`Parameter "${field}[${i}]" must be a non-empty string.`,
+			);
+		}
+	}
+	return value as string[];
+}
+
+function optionalNumberArray(
+	value: unknown,
+	field: string,
+): number[] | undefined {
+	if (value === undefined) return undefined;
+	if (!Array.isArray(value)) {
+		throw new Error(`Parameter "${field}" must be an array of numbers.`);
+	}
+	for (let i = 0; i < value.length; i++) {
+		const item = value[i];
+		if (typeof item !== "number" || !Number.isFinite(item) || !Number.isInteger(item) || item < 1) {
+			throw new Error(
+				`Parameter "${field}[${i}]" must be a positive integer.`,
+			);
+		}
+	}
+	return value as number[];
+}
+
+function optionalEnum<T extends string>(
+	value: unknown,
+	field: string,
+	allowed: readonly T[],
+): T | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "string" || !allowed.includes(value as T)) {
+		throw new Error(
+			`Parameter "${field}" must be one of: ${allowed.join(", ")}.`,
+		);
+	}
+	return value as T;
+}
+
+function requireEnum<T extends string>(
+	value: unknown,
+	field: string,
+	allowed: readonly T[],
+): T {
+	if (value === undefined) {
+		throw new Error(
+			`Parameter "${field}" is required and must be one of: ${allowed.join(", ")}.`,
+		);
+	}
+	return optionalEnum(value, field, allowed) as T;
+}
+
 const SwarmToolParams = Type.Object({
 	action: Type.Union(
 		[
@@ -239,20 +405,20 @@ export function createSwarmTools(
 		parameters: SwarmToolParams,
 		execute: async (_toolCallId, params: SwarmToolInput) => {
 			try {
+				const raw = asRecord(params);
+				const action = requireEnum(raw.action, "action", SWARM_ACTIONS);
 				const manager = getManager();
-				switch (params.action) {
+				switch (action) {
 					case "title": {
 						if (agentName !== "coordinator") {
 							return errorResult(
 								"Permission denied: only the coordinator may set the swarm title.",
 							);
 						}
-						if (!params.title || !params.title.trim()) {
-							return errorResult(
-								'Parameter "title" is required for action "title".',
-							);
-						}
-						manager.setTitle(params.title.trim());
+						const title = requireNonEmptyString(raw.title, "title", {
+							trim: true,
+						});
+						manager.setTitle(title);
 						return jsonResult({
 							ok: true,
 							action: "title",
@@ -261,28 +427,44 @@ export function createSwarmTools(
 					}
 
 					case "add": {
-						if (!params.name || !params.name.trim()) {
-							return errorResult(
-								'Parameter "name" is required for action "add".',
-							);
-						}
-						if (!params.brief || !params.brief.trim()) {
-							return errorResult(
-								'Parameter "brief" is required for action "add".',
-							);
-						}
+						const name = requireNonEmptyString(raw.name, "name", {
+							trim: true,
+						});
+						const brief = requireNonEmptyString(raw.brief, "brief");
+						const role = optionalString(raw.role, "role", { trim: true });
+						const model = optionalString(raw.model, "model", { trim: true });
+						const workspace = optionalEnum(
+							raw.workspace,
+							"workspace",
+							WORKSPACE_MODES,
+						);
+						const fork = optionalString(raw.fork, "fork", { trim: true });
+						const n = optionalFiniteNumber(raw.n, "n", {
+							integer: true,
+							min: 1,
+						});
+						const tasks = optionalStringArray(raw.tasks, "tasks", {
+							nonEmptyItems: true,
+						});
+						const channel = optionalString(raw.channel, "channel", {
+							trim: true,
+						});
+						const channels = optionalStringArray(raw.channels, "channels", {
+							nonEmptyItems: true,
+						});
+
 						const workers = await manager.addWorker(
 							{
-								name: params.name.trim(),
-								brief: params.brief,
-								role: params.role,
-								model: params.model,
-								workspace: params.workspace,
-								fork: params.fork,
-								n: params.n,
-								tasks: params.tasks,
-								channel: params.channel,
-								channels: params.channels,
+								name,
+								brief,
+								role,
+								model,
+								workspace,
+								fork,
+								n,
+								tasks,
+								channel,
+								channels,
 							},
 							agentName,
 						);
@@ -306,7 +488,7 @@ export function createSwarmTools(
 					}
 
 					case "models": {
-						const all = Boolean(params.all);
+						const all = optionalBoolean(raw.all, "all") ?? false;
 						const models = manager.listModels(all);
 						return jsonResult({
 							ok: true,
@@ -317,7 +499,13 @@ export function createSwarmTools(
 					}
 
 					case "model": {
-						const target = params.name?.trim() || agentName;
+						const name = optionalString(raw.name, "name", { trim: true });
+						const model = optionalString(raw.model, "model", { trim: true });
+						const reason = optionalString(raw.reason, "reason", {
+							allowEmpty: true,
+							trim: true,
+						});
+						const target = name || agentName;
 						if (target === "coordinator") {
 							return errorResult(
 								'Cannot switch the coordinator model via the swarm tool; specify a worker "name".',
@@ -325,9 +513,9 @@ export function createSwarmTools(
 						}
 						const worker = await manager.switchModel(
 							target,
-							params.model,
+							model,
 							agentName,
-							params.reason,
+							reason,
 						);
 						return jsonResult({
 							ok: true,
@@ -337,15 +525,10 @@ export function createSwarmTools(
 					}
 
 					case "kill": {
-						if (!params.name || !params.name.trim()) {
-							return errorResult(
-								'Parameter "name" is required for action "kill".',
-							);
-						}
-						const killed = await manager.killWorker(
-							params.name.trim(),
-							agentName,
-						);
+						const name = requireNonEmptyString(raw.name, "name", {
+							trim: true,
+						});
+						const killed = await manager.killWorker(name, agentName);
 						return jsonResult({
 							ok: true,
 							action: "kill",
@@ -354,32 +537,35 @@ export function createSwarmTools(
 					}
 
 					case "channel": {
-						if (!params.op) {
+						const op = requireEnum(raw.op, "op", CHANNEL_OPS);
+						const channel = optionalString(raw.channel, "channel", {
+							trim: true,
+						});
+						const topic = optionalString(raw.topic, "topic", {
+							allowEmpty: true,
+						});
+						const member = optionalString(raw.member, "member", { trim: true });
+						if (op !== "list" && !channel) {
 							return errorResult(
-								'Parameter "op" is required for action "channel".',
+								`Parameter "channel" is required for channel op "${op}".`,
 							);
 						}
 						const result = manager.channelOp(
-							params.op as ChannelOperation,
+							op as ChannelOperation,
 							{
-								channel: params.channel,
-								topic: params.topic,
-								member: params.member,
+								channel,
+								topic,
+								member,
 							},
 							agentName,
 						);
 						return jsonResult({
 							ok: true,
 							action: "channel",
-							op: params.op,
+							op,
 							result,
 						});
 					}
-
-					default:
-						return errorResult(
-							`Unknown swarm action "${String((params as { action?: unknown }).action)}".`,
-						);
 				}
 			} catch (err) {
 				return errorResult(err);
@@ -395,14 +581,14 @@ export function createSwarmTools(
 		parameters: PostMessageParams,
 		execute: async (_toolCallId, params: PostMessageInput) => {
 			try {
-				if (!params.text || !params.text.trim()) {
-					return errorResult('Parameter "text" must be a non-empty string.');
-				}
+				const raw = asRecord(params);
+				const text = requireNonEmptyString(raw.text, "text");
+				const channel = optionalString(raw.channel, "channel", { trim: true });
 				const manager = getManager();
 				const message = manager.board.post({
 					agent: agentName,
-					text: params.text,
-					channel: params.channel,
+					text,
+					channel,
 				});
 				return jsonResult({
 					ok: true,
@@ -423,8 +609,10 @@ export function createSwarmTools(
 		parameters: ReadBoardParams,
 		execute: async (_toolCallId, params: ReadBoardInput) => {
 			try {
+				const raw = asRecord(params);
+				const statusFlag = optionalBoolean(raw.status, "status") ?? false;
 				const manager = getManager();
-				if (params.status) {
+				if (statusFlag) {
 					const status = manager.getStatus();
 					return jsonResult({
 						ok: true,
@@ -433,14 +621,27 @@ export function createSwarmTools(
 					});
 				}
 
+				const since = optionalFiniteNumber(raw.since, "since", {
+					integer: true,
+					min: 0,
+				});
+				const limit = optionalFiniteNumber(raw.limit, "limit", {
+					integer: true,
+					min: 0,
+				});
+				const seqs = optionalNumberArray(raw.seqs, "seqs");
+				const requestedChannel = optionalString(raw.channel, "channel", {
+					trim: true,
+				});
+
 				const isCoordinator = agentName === "coordinator";
 				const worker = isCoordinator ? undefined : manager.getWorker(agentName);
-				const channel = params.channel ?? (isCoordinator ? "*" : undefined);
+				const channel = requestedChannel ?? (isCoordinator ? "*" : undefined);
 
 				const result = manager.board.read({
-					since: params.since,
-					limit: params.limit,
-					seqs: params.seqs,
+					since,
+					limit,
+					seqs,
 					channel,
 					viewer: isCoordinator ? undefined : agentName,
 					viewerChannels: worker ? worker.channels : undefined,
@@ -464,18 +665,30 @@ export function createSwarmTools(
 		parameters: SwarmWaitParams,
 		execute: async (_toolCallId, params: SwarmWaitInput, signal) => {
 			try {
+				const raw = asRecord(params);
+				const since = requireFiniteNumber(raw.since, "since", {
+					integer: true,
+					min: 0,
+				});
+				const mentionsOnly =
+					optionalBoolean(raw.mentions_only, "mentions_only") ?? true;
+				const channel = optionalString(raw.channel, "channel", { trim: true });
+				const timeoutMs = optionalFiniteNumber(raw.timeout_ms, "timeout_ms", {
+					min: 0,
+				});
+
 				const manager = getManager();
 				const isCoordinator = agentName === "coordinator";
 				const worker = isCoordinator ? undefined : manager.getWorker(agentName);
 
 				const result = await manager.board.wait({
 					agent: agentName,
-					since: params.since,
-					mentionsOnly: params.mentions_only ?? true,
+					since,
+					mentionsOnly,
 					group: worker?.group,
 					channels: isCoordinator ? undefined : worker?.channels,
-					channel: params.channel,
-					timeoutMs: params.timeout_ms,
+					channel,
+					timeoutMs,
 					signal,
 				});
 

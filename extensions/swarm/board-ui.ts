@@ -86,14 +86,39 @@ function scaleRgb(rgb: Rgb, factor: number): Rgb {
 	];
 }
 
+function safeStr(value: unknown, fallback = ""): string {
+	if (typeof value === "string") return value;
+	if (value == null) return fallback;
+	return String(value);
+}
+
+function safeNonEmptyStr(value: unknown, fallback: string): string {
+	if (typeof value === "string" && value.trim().length > 0) return value;
+	return fallback;
+}
+
+function getCoordinatorState(snapshot: SwarmSnapshot | null | undefined): WorkerState {
+	const s = (snapshot as { coordinatorState?: unknown } | null | undefined)
+		?.coordinatorState;
+	if (s === "working" || s === "waiting" || s === "stopped" || s === "killed") {
+		return s;
+	}
+	return "waiting";
+}
+
+function safeArray<T>(value: unknown): T[] {
+	return Array.isArray(value) ? (value as T[]) : [];
+}
+
 /**
  * Deterministic per-worker accent RGB color.
  */
 export function workerAccentRgb(name: string): Rgb {
-	if (name === "coordinator") return COORDINATOR_GOLD;
+	const key = safeStr(name);
+	if (key === "coordinator") return COORDINATOR_GOLD;
 	let hash = 2166136261;
-	for (let i = 0; i < name.length; i++) {
-		hash ^= name.charCodeAt(i);
+	for (let i = 0; i < key.length; i++) {
+		hash ^= key.charCodeAt(i);
 		hash = Math.imul(hash, 16777619);
 	}
 	return WORKER_ACCENT_PALETTE[(hash >>> 0) % WORKER_ACCENT_PALETTE.length];
@@ -170,25 +195,7 @@ const HEADER_QUEEN_GRID: readonly string[] = [
 	"..........",
 ];
 
-// 6x6 roster card bees -> 3 terminal lines x 6 cols
-const CARD_COORD_GRID_0: readonly string[] = [
-	".G.GW.",
-	".GGWw.",
-	"BTKTB.",
-	"BTKTKB",
-	".SKSSB",
-	"......",
-];
-
-const CARD_COORD_GRID_1: readonly string[] = [
-	".G.G..",
-	".GGWW.",
-	"BTKTB.",
-	"BTKTKB",
-	".SKSSB",
-	"......",
-];
-
+// 6x6 worker card bees (from 1461340) -> 3 terminal lines x 6 cols
 const CARD_WORKER_GRID_0: readonly string[] = [
 	"..WW..",
 	"..wW..",
@@ -206,6 +213,15 @@ const CARD_WORKER_GRID_1: readonly string[] = [
 	".SKSS.",
 	"......",
 ];
+
+// 6x6 coordinator card bee: horizontally mirrored worker bee -> 3 terminal lines x 6 cols
+const CARD_COORD_GRID_0: readonly string[] = CARD_WORKER_GRID_0.map((row) =>
+	row.split("").reverse().join(""),
+);
+
+const CARD_COORD_GRID_1: readonly string[] = CARD_WORKER_GRID_1.map((row) =>
+	row.split("").reverse().join(""),
+);
 
 // 2x5 mini bee for compact/exported usage
 const MINI_BEE_GRID_0: readonly string[] = [".WW..", "KYKYA"];
@@ -300,11 +316,12 @@ const WORKER_STATE_ORDER: Record<WorkerState, number> = {
  * Returns `undefined` when no swarm is active.
  */
 export function formatSwarmStatus(snapshot: SwarmSnapshot): string | undefined {
-	if (
-		snapshot.workers.length === 0 &&
-		snapshot.head === 0 &&
-		snapshot.messages.length === 0
-	) {
+	if (!snapshot || typeof snapshot !== "object") return undefined;
+	const workers = safeArray<WorkerInfo>(snapshot.workers);
+	const messages = safeArray<BoardMessage>(snapshot.messages);
+	const head = typeof snapshot.head === "number" && Number.isFinite(snapshot.head) ? snapshot.head : 0;
+
+	if (workers.length === 0 && head === 0 && messages.length === 0) {
 		return undefined;
 	}
 
@@ -312,7 +329,8 @@ export function formatSwarmStatus(snapshot: SwarmSnapshot): string | undefined {
 	let waiting = 0;
 	let stopped = 0;
 
-	for (const worker of snapshot.workers) {
+	for (const worker of workers) {
+		if (!worker || typeof worker !== "object") continue;
 		if (worker.state === "working") working++;
 		else if (worker.state === "waiting") waiting++;
 		else if (worker.state === "stopped") stopped++;
@@ -329,22 +347,22 @@ export function formatSwarmStatus(snapshot: SwarmSnapshot): string | undefined {
 		parts.push("idle");
 	}
 
-	parts.push(`#${snapshot.head}`);
+	parts.push(`#${head}`);
 	return parts.join(" · ");
 }
 
-function fitWidth(text: string, width: number): string {
+function fitWidth(text: unknown, width: number): string {
 	if (width <= 0) return "";
-	return truncateToWidth(text, width, "…", true);
+	return truncateToWidth(safeStr(text), width, "…", true);
 }
 
-function clipWidth(text: string, width: number): string {
+function clipWidth(text: unknown, width: number): string {
 	if (width <= 0) return "";
-	return truncateToWidth(text, width, "…", false);
+	return truncateToWidth(safeStr(text), width, "…", false);
 }
 
-function formatTimeHMS(raw: string): string {
-	if (!raw) return "--:--:--";
+function formatTimeHMS(raw: unknown): string {
+	if (typeof raw !== "string" || !raw) return "--:--:--";
 	const match = raw.match(/(\d{2}:\d{2}:\d{2})/);
 	if (match) return match[1];
 	const parsed = new Date(raw);
@@ -354,12 +372,12 @@ function formatTimeHMS(raw: string): string {
 	return raw.slice(0, 8);
 }
 
-function formatTimeHM(raw: string): string {
+function formatTimeHM(raw: unknown): string {
 	return formatTimeHMS(raw).slice(0, 5);
 }
 
-function formatRelativeTime(raw: string | undefined): string {
-	if (!raw) return "";
+function formatRelativeTime(raw: unknown): string {
+	if (typeof raw !== "string" || !raw) return "";
 	const parsed = new Date(raw.includes("T") ? raw : raw.replace(" ", "T"));
 	if (Number.isNaN(parsed.getTime())) return "";
 	const diffSec = Math.max(0, Math.floor((Date.now() - parsed.getTime()) / 1000));
@@ -371,22 +389,25 @@ function formatRelativeTime(raw: string | undefined): string {
 	return `${Math.floor(diffHr / 24)}d ago`;
 }
 
-function shortModelName(model: string): string {
-	if (!model) return "";
+function shortModelName(model: unknown): string {
+	if (typeof model !== "string" || !model) return "";
 	const slash = model.lastIndexOf("/");
 	return slash >= 0 ? model.slice(slash + 1) : model;
 }
 
-function sortWorkers(workers: readonly WorkerInfo[]): WorkerInfo[] {
-	return [...workers].sort((a, b) => {
-		const stateDiff = WORKER_STATE_ORDER[a.state] - WORKER_STATE_ORDER[b.state];
-		if (stateDiff !== 0) return stateDiff;
-		return a.name.localeCompare(b.name);
-	});
+function sortWorkers(workers: readonly WorkerInfo[] | undefined | null): WorkerInfo[] {
+	return safeArray<WorkerInfo>(workers)
+		.filter((w): w is WorkerInfo => Boolean(w && typeof w === "object"))
+		.sort((a, b) => {
+			const stateDiff =
+				(WORKER_STATE_ORDER[a.state] ?? 99) - (WORKER_STATE_ORDER[b.state] ?? 99);
+			if (stateDiff !== 0) return stateDiff;
+			return safeStr(a.name).localeCompare(safeStr(b.name));
+		});
 }
 
 function extractPlanGoal(plan: SwarmPlan): { title: string; line?: string } {
-	const rawGoal = plan.goal as unknown;
+	const rawGoal = (plan as { goal?: unknown } | null)?.goal;
 	if (typeof rawGoal === "string") {
 		const lines = rawGoal.split(/\r?\n/).filter((l) => l.trim().length > 0);
 		return {
@@ -397,8 +418,8 @@ function extractPlanGoal(plan: SwarmPlan): { title: string; line?: string } {
 	if (rawGoal && typeof rawGoal === "object") {
 		const obj = rawGoal as { title?: unknown; line?: unknown };
 		return {
-			title: typeof obj.title === "string" && obj.title ? obj.title : "Swarm Plan",
-			line: typeof obj.line === "string" && obj.line ? obj.line : undefined,
+			title: safeNonEmptyStr(obj.title, "Swarm Plan"),
+			line: typeof obj.line === "string" && obj.line.trim() ? obj.line : undefined,
 		};
 	}
 	return { title: "Swarm Plan" };
@@ -407,24 +428,26 @@ function extractPlanGoal(plan: SwarmPlan): { title: string; line?: string } {
 function getAvailableChannels(snapshot: SwarmSnapshot): string[] {
 	const seen = new Set<string>();
 	const ordered: string[] = ["*"];
+	const channels = safeArray<{ name?: unknown }>(snapshot?.channels);
+	const messages = safeArray<{ channel?: unknown }>(snapshot?.messages);
 
 	for (const def of ["main", "general"]) {
-		const hasInChannels = snapshot.channels.some((c) => c.name === def);
-		const hasInMessages = snapshot.messages.some((m) => m.channel === def);
+		const hasInChannels = channels.some((c) => c?.name === def);
+		const hasInMessages = messages.some((m) => m?.channel === def);
 		if (hasInChannels || hasInMessages) {
 			seen.add(def);
 			ordered.push(def);
 		}
 	}
 
-	for (const ch of snapshot.channels) {
-		if (ch.name && !seen.has(ch.name)) {
+	for (const ch of channels) {
+		if (typeof ch?.name === "string" && ch.name && !seen.has(ch.name)) {
 			seen.add(ch.name);
 			ordered.push(ch.name);
 		}
 	}
-	for (const msg of snapshot.messages) {
-		if (msg.channel && !seen.has(msg.channel)) {
+	for (const msg of messages) {
+		if (typeof msg?.channel === "string" && msg.channel && !seen.has(msg.channel)) {
 			seen.add(msg.channel);
 			ordered.push(msg.channel);
 		}
@@ -436,12 +459,12 @@ function getAvailableChannels(snapshot: SwarmSnapshot): string[] {
 	return ordered;
 }
 
-function parsePostPreview(text: string): {
+function parsePostPreview(text: unknown): {
 	badgeType: "done" | "mention" | "none";
 	badgeText: string;
 	body: string;
 } {
-	const flat = (text || "").replace(/\s+/g, " ").trim();
+	const flat = safeStr(text).replace(/\s+/g, " ").trim();
 	// Leading [done]
 	const leadDone = flat.match(/^\[done\]\s*(.*)$/i);
 	if (leadDone) {
@@ -458,11 +481,11 @@ function parsePostPreview(text: string): {
 }
 
 function highlightBody(
-	text: string,
+	text: unknown,
 	theme: Theme,
 	knownWorkers?: ReadonlySet<string>,
 ): string {
-	return text
+	return safeStr(text)
 		.replace(/\[done\]/gi, (m) => colorizeRgb(GREEN_DONE, m, true))
 		.replace(
 			/(^|[\s([{"'])((?:@#?[a-zA-Z0-9_-]+))/g,
@@ -485,8 +508,9 @@ function highlightBody(
 
 function summarizeModels(workers: readonly WorkerInfo[]): string {
 	const models = new Set<string>();
-	for (const w of workers) {
-		if (w.model) models.add(shortModelName(w.model));
+	for (const w of safeArray<WorkerInfo>(workers)) {
+		const m = shortModelName(w?.model);
+		if (m) models.add(m);
 	}
 	if (models.size === 0) return "";
 	if (models.size === 1) return `all on ${[...models][0]}`;
@@ -506,6 +530,9 @@ export function createSwarmBoardComponent(
 	let selectedPostSeq: number | null = null;
 	let followLatest = true;
 	let showDetail = true;
+	let zoomed = false;
+	let zoomScrollOffset = 0;
+	let lastZoomMaxScroll = 0;
 	let channelFilter = "*";
 	let composing = false;
 	let animFrame = 0;
@@ -545,8 +572,10 @@ export function createSwarmBoardComponent(
 	const buzzTimer = setInterval(() => {
 		if (disposed) return;
 		const snapshot = getSnapshot();
-		const anyWorking = snapshot.workers.some((w) => w.state === "working");
-		if (anyWorking) {
+		const hasWorking =
+			getCoordinatorState(snapshot) === "working" ||
+			safeArray<WorkerInfo>(snapshot?.workers).some((w) => w?.state === "working");
+		if (hasWorking) {
 			animFrame = animFrame === 0 ? 1 : 0;
 			tui.requestRender();
 		}
@@ -557,13 +586,21 @@ export function createSwarmBoardComponent(
 	}
 
 	function getFilteredPosts(snapshot: SwarmSnapshot): BoardMessage[] {
+		const msgs = safeArray<BoardMessage>(snapshot?.messages).filter(
+			(m): m is BoardMessage => Boolean(m && typeof m === "object"),
+		);
 		return channelFilter === "*"
-			? snapshot.messages
-			: snapshot.messages.filter((m) => m.channel === channelFilter);
+			? msgs
+			: msgs.filter((m) => m.channel === channelFilter);
 	}
 
 	function getRosterNames(snapshot: SwarmSnapshot): string[] {
-		return ["coordinator", ...sortWorkers(snapshot.workers).map((w) => w.name)];
+		return [
+			"coordinator",
+			...sortWorkers(snapshot?.workers)
+				.filter((w) => w.state !== "killed")
+				.map((w) => safeNonEmptyStr(w.name, "worker")),
+		];
 	}
 
 	function resolveSelectedPostIndex(posts: readonly BoardMessage[]): number {
@@ -638,7 +675,9 @@ export function createSwarmBoardComponent(
 
 	function enterComposeMode(): void {
 		const snapshot = getSnapshot();
-		const selectedWorker = snapshot.workers.find((w) => w.name === selectedMember);
+		const selectedWorker = safeArray<WorkerInfo>(snapshot?.workers).find(
+			(w) => w?.name === selectedMember,
+		);
 		const prefill =
 			focusedPane === "roster" && selectedWorker && selectedWorker.state !== "killed"
 				? `@${selectedWorker.name} `
@@ -650,19 +689,21 @@ export function createSwarmBoardComponent(
 	}
 
 	function buildHeaderSection(snapshot: SwarmSnapshot, width: number): string[] {
-		const title = snapshot.title || "Swarm";
+		const title = safeNonEmptyStr(snapshot?.title, "Swarm");
+		const messages = safeArray<BoardMessage>(snapshot?.messages);
+		const workers = safeArray<WorkerInfo>(snapshot?.workers);
 		const followTag = followLatest
 			? colorizeRgb(GREEN_DONE, "[follow: on]")
 			: theme.fg("muted", "[follow: off]");
 		const chTag =
 			channelFilter === "*" ? "" : ` · ${theme.fg("accent", `#${channelFilter}`)}`;
-		const headerText = `${colorizeRgb(BLUE_ACCENT, "Swarm board", true)} ${theme.bold(`"${title}"`)} ${theme.fg("dim", "·")} ${theme.fg("muted", `${snapshot.messages.length} posts`)} ${theme.fg("dim", "·")} ${followTag}${chTag}`;
+		const headerText = `${colorizeRgb(BLUE_ACCENT, "Swarm board", true)} ${theme.bold(`"${title}"`)} ${theme.fg("dim", "·")} ${theme.fg("muted", `${messages.length} posts`)} ${theme.fg("dim", "·")} ${followTag}${chTag}`;
 
 		if (width < 58) {
-			const mini = renderMiniBee(
-				snapshot.workers.some((w) => w.state === "working") ? "working" : "idle",
-				animFrame,
-			);
+			const hasWorking =
+				getCoordinatorState(snapshot) === "working" ||
+				workers.some((w) => w?.state === "working");
+			const mini = renderMiniBee(hasWorking ? "working" : "idle", animFrame);
 			return [clipWidth(` ${mini} ${headerText}`, width)];
 		}
 
@@ -682,18 +723,41 @@ export function createSwarmBoardComponent(
 		maxLines: number,
 	): string[] {
 		if (maxLines <= 0) return [];
+		const workers = sortWorkers(snapshot?.workers);
 		const workerMap = new Map<string, WorkerInfo>();
-		for (const w of snapshot.workers) workerMap.set(w.name, w);
+		for (const w of workers) {
+			const name = safeNonEmptyStr(w.name, "");
+			if (name) workerMap.set(name, w);
+		}
 
 		const lines: string[] = [];
 
-		if (snapshot.plan) {
-			const tasks = snapshot.plan.tasks ?? [];
-			const doneCount = tasks.filter((t) => t.status === "done").length;
+		if (snapshot?.plan && typeof snapshot.plan === "object") {
+			const tasks = safeArray<{
+				id?: unknown;
+				title?: unknown;
+				owner?: unknown;
+				status?: unknown;
+			}>(snapshot.plan.tasks).filter((t) => Boolean(t && typeof t === "object"));
+			const threads = safeArray<{
+				title?: unknown;
+				status?: unknown;
+				participants?: unknown;
+				tasks?: unknown;
+			}>(snapshot.plan.threads).filter((t) => Boolean(t && typeof t === "object"));
+
+			// Support both top-level plan.tasks and nested plan.threads[*].tasks
+			const allNestedTasks = threads.flatMap((th) =>
+				safeArray<{ status?: unknown; owner?: unknown }>(th.tasks).filter((t) =>
+					Boolean(t && typeof t === "object"),
+				),
+			);
+			const effectiveTasks = tasks.length > 0 ? tasks : allNestedTasks;
+			const doneCount = effectiveTasks.filter((t) => t.status === "done").length;
 			const countText =
-				tasks.length > 0
-					? `${doneCount} of ${tasks.length} tasks done`
-					: `${snapshot.plan.threads?.length ?? 0} threads`;
+				effectiveTasks.length > 0
+					? `${doneCount} of ${effectiveTasks.length} tasks done`
+					: `${threads.length} threads`;
 
 			lines.push(
 				clipWidth(
@@ -708,23 +772,33 @@ export function createSwarmBoardComponent(
 				: `  ${theme.bold(title)}`;
 			lines.push(clipWidth(goalLine, width));
 
-			const threads = snapshot.plan.threads ?? [];
 			const titleCol = Math.max(16, Math.min(26, Math.floor(width * 0.25)));
 			const maxThreads = Math.max(0, maxLines - lines.length);
 
 			for (const thread of threads.slice(0, maxThreads)) {
-				const participants = thread.participants ?? [];
-				const threadTasks = tasks.filter(
-					(t) => t.owner && participants.includes(t.owner),
+				const participants = safeArray<unknown>(thread.participants).filter(
+					(p): p is string => typeof p === "string" && p.length > 0,
 				);
-				const tTotal = threadTasks.length > 0 ? threadTasks.length : 1;
+				const nestedTasks = safeArray<{ status?: unknown }>(thread.tasks).filter(
+					(t) => Boolean(t && typeof t === "object"),
+				);
+				const matchedTasks =
+					nestedTasks.length > 0
+						? nestedTasks
+						: tasks.filter(
+								(t) =>
+									typeof t.owner === "string" &&
+									participants.includes(t.owner),
+							);
+				const tTotal = matchedTasks.length > 0 ? matchedTasks.length : 1;
 				const tDone =
-					threadTasks.length > 0
-						? threadTasks.filter((t) => t.status === "done").length
+					matchedTasks.length > 0
+						? matchedTasks.filter((t) => t.status === "done").length
 						: thread.status === "resolved"
 							? 1
 							: 0;
-				const isDone = thread.status === "resolved" || (tTotal > 0 && tDone === tTotal);
+				const isDone =
+					thread.status === "resolved" || (tTotal > 0 && tDone === tTotal);
 				const activeWorker = participants
 					.map((p) => workerMap.get(p))
 					.find((w) => w && w.state === "working");
@@ -735,7 +809,8 @@ export function createSwarmBoardComponent(
 						? colorizeRgb(BLUE_ACCENT, "●")
 						: theme.fg("muted", "●");
 
-				const tTitle = fitWidth(thread.title, titleCol);
+				const threadTitle = safeNonEmptyStr(thread.title, "Untitled");
+				const tTitle = fitWidth(threadTitle, titleCol);
 				const barLen = Math.max(1, Math.min(6, Math.round((tDone / tTotal) * 6)));
 				const bar = isDone
 					? colorizeRgb(GREEN_DONE, "█".repeat(barLen))
@@ -743,14 +818,16 @@ export function createSwarmBoardComponent(
 				const barPadded = fitWidth(bar, 6);
 				const frac = theme.fg("muted", `${tDone}/${tTotal}`.padStart(4, " "));
 
+				const statusLabel = safeNonEmptyStr(thread.status, "open");
 				let statusStr = theme.fg("muted", "done");
 				if (!isDone) {
 					if (activeWorker) {
-						statusStr = `${colorizeWorker(activeWorker.name, activeWorker.name)} ${theme.fg("muted", "working")}`;
+						const awName = safeNonEmptyStr(activeWorker.name, "worker");
+						statusStr = `${colorizeWorker(awName, awName)} ${theme.fg("muted", "working")}`;
 					} else if (participants.length > 0) {
-						statusStr = `${colorizeWorker(participants[0], participants[0])} ${theme.fg("muted", thread.status ?? "open")}`;
+						statusStr = `${colorizeWorker(participants[0], participants[0])} ${theme.fg("muted", statusLabel)}`;
 					} else {
-						statusStr = theme.fg("muted", thread.status ?? "open");
+						statusStr = theme.fg("muted", statusLabel);
 					}
 				}
 
@@ -762,11 +839,11 @@ export function createSwarmBoardComponent(
 		}
 
 		// Clean compact fallback when plan.json is null
-		const working = snapshot.workers.filter((w) => w.state === "working").length;
+		const working = workers.filter((w) => w.state === "working").length;
 		const summary =
-			snapshot.workers.length === 0
+			workers.length === 0
 				? "no workers spawned yet"
-				: `${working} of ${snapshot.workers.length} workers active`;
+				: `${working} of ${workers.length} workers active`;
 		lines.push(
 			clipWidth(
 				`${theme.bold("Overview")} ${theme.fg("dim", "·")} ${theme.fg("muted", summary)}`,
@@ -782,10 +859,19 @@ export function createSwarmBoardComponent(
 		maxRowsOfCards: number,
 	): string[] {
 		const workers = sortWorkers(snapshot.workers);
-		const totalMembers = workers.length + 1;
-		const workingCount = workers.filter((w) => w.state === "working").length;
-		const waitingCount = workers.filter((w) => w.state === "waiting").length;
-		const modelSummary = summarizeModels(workers);
+		const activeWorkers = workers.filter((w) => w.state !== "killed");
+		const retiredWorkers = workers.filter((w) => w.state === "killed");
+		const coordState = getCoordinatorState(snapshot);
+		const totalMembers = activeWorkers.length + 1;
+		const workingCount =
+			activeWorkers.filter((w) => w.state === "working").length +
+			(coordState === "working" ? 1 : 0);
+		const waitingCount =
+			activeWorkers.filter((w) => w.state === "waiting").length +
+			(coordState === "waiting" ? 1 : 0);
+		const modelSummary = summarizeModels(
+			activeWorkers.length > 0 ? activeWorkers : workers,
+		);
 
 		const titleStyled =
 			focusedPane === "roster"
@@ -803,18 +889,26 @@ export function createSwarmBoardComponent(
 
 		// Compute latest message timestamp per member
 		const lastPosted = new Map<string, string>();
-		for (const msg of snapshot.messages) {
-			lastPosted.set(msg.agent, msg.time);
+		for (const msg of safeArray<BoardMessage>(snapshot?.messages)) {
+			if (msg && typeof msg.agent === "string" && typeof msg.time === "string") {
+				lastPosted.set(msg.agent, msg.time);
+			}
 		}
 
 		type RosterMember = {
 			name: string;
-			state: WorkerState | "coordinator";
+			state: WorkerState;
 		};
 		const members: RosterMember[] = [
-			{ name: "coordinator", state: "coordinator" },
-			...workers.map((w) => ({ name: w.name, state: w.state })),
+			{ name: "coordinator", state: coordState },
+			...activeWorkers.map((w) => ({
+				name: safeNonEmptyStr(w.name, "worker"),
+				state: w.state ?? "waiting",
+			})),
 		];
+		if (!members.some((m) => m.name === selectedMember)) {
+			selectedMember = "coordinator";
+		}
 
 		const cardWidth = width >= 120 ? 24 : width >= 72 ? 23 : Math.max(18, width);
 		const cols = Math.max(1, Math.floor(width / cardWidth));
@@ -858,7 +952,7 @@ export function createSwarmBoardComponent(
 				const selMark = isSelected ? colorizeRgb(BLUE_ACCENT, " ▸") : "";
 
 				let stateText: string;
-				if (member.state === "coordinator" || member.state === "working") {
+				if (member.state === "working") {
 					stateText = colorizeRgb(GREEN_DONE, "● working");
 				} else if (member.state === "waiting") {
 					stateText = theme.fg("muted", "○ waiting");
@@ -883,6 +977,18 @@ export function createSwarmBoardComponent(
 			out.push(clipWidth(line0Parts.join(""), width));
 			out.push(clipWidth(line1Parts.join(""), width));
 			out.push(clipWidth(line2Parts.join(""), width));
+		}
+
+		if (retiredWorkers.length > 0) {
+			const retiredNames = retiredWorkers
+				.map((w) => safeNonEmptyStr(w.name, "worker"))
+				.join(", ");
+			out.push(
+				clipWidth(
+					theme.fg("dim", `Retired (${retiredWorkers.length}): ${retiredNames}`),
+					width,
+				),
+			);
 		}
 
 		return out;
@@ -935,7 +1041,7 @@ export function createSwarmBoardComponent(
 			width,
 		);
 
-		const maxSeqDigits = Math.max(2, String(snapshot.head || 1).length);
+		const maxSeqDigits = Math.max(2, String(snapshot?.head || 1).length);
 		const agentCol = width >= 90 ? 12 : width >= 68 ? 10 : 8;
 
 		const out: string[] = [header];
@@ -943,7 +1049,7 @@ export function createSwarmBoardComponent(
 			const msg = posts[i];
 			const isSelected = i === selectedIdx;
 			const cursor = isSelected ? colorizeRgb(BLUE_ACCENT, ">", true) : " ";
-			const seqRaw = `#${msg.seq}`.padStart(maxSeqDigits + 1, " ");
+			const seqRaw = `#${msg.seq ?? 0}`.padStart(maxSeqDigits + 1, " ");
 			const seqStyled = isSelected
 				? colorizeRgb(BLUE_ACCENT, seqRaw, true)
 				: theme.fg("dim", seqRaw);
@@ -951,7 +1057,7 @@ export function createSwarmBoardComponent(
 			const timeStyled = isSelected
 				? colorizeRgb(BLUE_ACCENT, timeRaw)
 				: theme.fg("dim", timeRaw);
-			const agentFit = fitWidth(msg.agent, agentCol);
+			const agentFit = fitWidth(safeNonEmptyStr(msg.agent, "unknown"), agentCol);
 			const agentStyled = isSelected
 				? colorizeRgb(BLUE_ACCENT, agentFit, true)
 				: theme.fg("text", agentFit);
@@ -983,33 +1089,50 @@ export function createSwarmBoardComponent(
 		maxLines: number,
 	): string[] {
 		if (maxLines <= 0) return [];
-		const knownWorkers = new Set(snapshot.workers.map((w) => w.name.toLowerCase()));
+		const knownWorkers = new Set(
+			sortWorkers(snapshot?.workers).map((w) => safeStr(w.name).toLowerCase()),
+		);
 
 		// When Roster pane is focused, show selected member's inspector + live activity log
 		if (focusedPane === "roster") {
-			const worker = snapshot.workers.find((w) => w.name === selectedMember);
+			const worker = sortWorkers(snapshot?.workers).find(
+				(w) => w.name === selectedMember,
+			);
+			const coordState = getCoordinatorState(snapshot);
+			const workerName = worker ? safeNonEmptyStr(worker.name, "worker") : "coordinator";
 			const headerText = worker
-				? `${theme.bold("Inspector")} ${theme.fg("dim", "·")} ${colorizeWorker(worker.name, worker.name, true)} ${theme.fg("muted", `(${worker.state})`)} ${theme.fg("dim", "·")} ${theme.fg("muted", shortModelName(worker.model) || "default")}`
-				: `${theme.bold("Inspector")} ${theme.fg("dim", "·")} ${colorizeWorker("coordinator", "coordinator", true)} ${theme.fg("muted", "(Swarm Coordinator)")}`;
+				? `${theme.bold("Inspector")} ${theme.fg("dim", "·")} ${colorizeWorker(workerName, workerName, true)} ${theme.fg("muted", `(${safeNonEmptyStr(worker.state, "waiting")})`)} ${theme.fg("dim", "·")} ${theme.fg("muted", shortModelName(worker.model) || "default")}`
+				: `${theme.bold("Inspector")} ${theme.fg("dim", "·")} ${colorizeWorker("coordinator", "coordinator", true)} ${theme.fg("muted", `(${coordState})`)} ${theme.fg("dim", "·")} ${theme.fg("muted", "Swarm Coordinator")}`;
 
 			const lines: string[] = [clipWidth(headerText, width)];
 			if (worker) {
-				const ws = `${worker.workspaceMode}${worker.branch ? ` (${worker.branch})` : ""} · ${worker.workspacePath}`;
+				const wsMode = safeNonEmptyStr(worker.workspaceMode, "inherit");
+				const wsPath = safeStr(worker.workspacePath);
+				const wsBranch =
+					typeof worker.branch === "string" && worker.branch
+						? ` (${worker.branch})`
+						: "";
+				const ws = `${wsMode}${wsBranch}${wsPath ? ` · ${wsPath}` : ""}`;
 				lines.push(clipWidth(`  ${theme.fg("dim", ws)}`, width));
-				if (worker.error) {
-					lines.push(clipWidth(`  ${theme.fg("error", `Error: ${worker.error}`)}`, width));
+				if (typeof worker.error === "string" && worker.error) {
+					lines.push(
+						clipWidth(`  ${theme.fg("error", `Error: ${worker.error}`)}`, width),
+					);
 				}
 			}
 
-			const entries = getWorkerLog(selectedMember) ?? [];
+			const entries = safeArray<WorkerLogEntry>(getWorkerLog(selectedMember));
 			const remaining = Math.max(0, maxLines - lines.length);
 			if (entries.length === 0) {
 				if (remaining > 0) {
-					lines.push(clipWidth(`  ${theme.fg("dim", "No activity logged yet.")}`, width));
+					lines.push(
+						clipWidth(`  ${theme.fg("dim", "No activity logged yet.")}`, width),
+					);
 				}
 			} else {
 				const tail = entries.slice(-remaining);
 				for (const e of tail) {
+					if (!e || typeof e !== "object") continue;
 					const t = theme.fg("dim", formatTimeHMS(e.time));
 					const k =
 						e.kind === "error"
@@ -1019,7 +1142,7 @@ export function createSwarmBoardComponent(
 								: e.kind === "message"
 									? colorizeRgb(GREEN_DONE, "[msg]")
 									: theme.fg("muted", "[info]");
-					lines.push(clipWidth(`  ${t} ${k} ${e.text}`, width));
+					lines.push(clipWidth(`  ${t} ${k} ${safeStr(e.text)}`, width));
 				}
 			}
 			while (lines.length < maxLines) lines.push("");
@@ -1035,21 +1158,25 @@ export function createSwarmBoardComponent(
 			return lines.slice(0, maxLines);
 		}
 
-		const isDone = /\[done\]/i.test(selectedPost.text);
+		const postText = safeStr(selectedPost.text);
+		const postAgent = safeNonEmptyStr(selectedPost.agent, "unknown");
+		const isDone = /\[done\]/i.test(postText);
 		const doneTag = isDone ? `  ${colorizeRgb(GREEN_DONE, "done", true)}` : "";
 		const chTag =
-			selectedPost.channel && selectedPost.channel !== "main"
+			typeof selectedPost.channel === "string" &&
+			selectedPost.channel &&
+			selectedPost.channel !== "main"
 				? ` ${theme.fg("accent", `#${selectedPost.channel}`)}`
 				: "";
 		const header = clipWidth(
-			`${theme.bold("Message")} ${theme.fg("dim", "·")} ${theme.fg("muted", `#${selectedPost.seq} ${selectedPost.agent}`)}${doneTag}${chTag} ${theme.fg("dim", "·")} ${theme.fg("muted", formatTimeHMS(selectedPost.time))}`,
+			`${theme.bold("Message")} ${theme.fg("dim", "·")} ${theme.fg("muted", `#${selectedPost.seq ?? 0} ${postAgent}`)}${doneTag}${chTag} ${theme.fg("dim", "·")} ${theme.fg("muted", formatTimeHMS(selectedPost.time))}`,
 			width,
 		);
 
 		const lines: string[] = [header];
 		const bodySlots = Math.max(0, maxLines - 1);
 		if (bodySlots > 0) {
-			const highlighted = highlightBody(selectedPost.text || "", theme, knownWorkers);
+			const highlighted = highlightBody(postText, theme, knownWorkers);
 			const wrapped = wrapTextWithAnsi(highlighted, Math.max(10, width - 2));
 			for (const wl of wrapped.slice(0, bodySlots)) {
 				lines.push(clipWidth(`  ${wl}`, width));
@@ -1092,6 +1219,7 @@ export function createSwarmBoardComponent(
 		const keyHint = [
 			`${theme.bold("tab")} ${theme.fg("dim", "switch pane")}`,
 			`${theme.bold("enter")} ${theme.fg("dim", detailToggle)}`,
+			`${theme.bold("z")} ${theme.fg("dim", "zoom")}`,
 			`${theme.bold("f")} ${theme.fg("dim", "follow")}`,
 			`${theme.bold("p")} ${theme.fg("dim", "post")}`,
 			`${theme.bold("c")} ${theme.fg("dim", "filter")}`,
@@ -1099,6 +1227,210 @@ export function createSwarmBoardComponent(
 		].join(theme.fg("dim", " · "));
 
 		return [clipWidth(statusLine, width), clipWidth(`  ${keyHint}`, width)];
+	}
+
+	function buildZoomedView(
+		snapshot: SwarmSnapshot,
+		posts: readonly BoardMessage[],
+		selectedIdx: number,
+		selectedPost: BoardMessage | undefined,
+		width: number,
+		targetHeight: number,
+	): string[] {
+		const rule = theme.fg("borderMuted", "─".repeat(width));
+		const bodyHeight = Math.max(4, targetHeight - 5); // header(1) + rule(1) + body + rule(1) + footer(2)
+		const wrapWidth = Math.max(10, width - 2);
+		const knownWorkers = new Set(
+			sortWorkers(snapshot?.workers).map((w) => safeStr(w.name).toLowerCase()),
+		);
+
+		let headerBase: string;
+		let footerSubject: string;
+		const contentLines: string[] = [];
+
+		if (focusedPane === "roster") {
+			const workers = sortWorkers(snapshot?.workers);
+			const names = getRosterNames(snapshot);
+			const memberIdx = Math.max(0, names.indexOf(selectedMember));
+			const worker = workers.find((w) => w.name === selectedMember);
+			const memberName = worker
+				? safeNonEmptyStr(worker.name, "worker")
+				: "coordinator";
+			const coordState = getCoordinatorState(snapshot);
+			const stateLabel = worker
+				? safeNonEmptyStr(worker.state, "waiting")
+				: coordState;
+			const modelLabel = worker
+				? shortModelName(worker.model) || "default"
+				: "Swarm Coordinator";
+
+			headerBase = `${colorizeRgb(BLUE_ACCENT, "Inspector (zoomed)", true)} ${theme.fg("dim", "·")} ${colorizeWorker(memberName, memberName, true)} ${theme.fg("muted", `(${stateLabel})`)} ${theme.fg("dim", "·")} ${theme.fg("muted", modelLabel)}`;
+			footerSubject = `Member ${memberIdx + 1}/${names.length} (${memberName})`;
+
+			if (worker) {
+				const role = safeNonEmptyStr(worker.role, "");
+				if (role) {
+					contentLines.push(`  ${theme.fg("muted", "Role:")} ${role}`);
+				}
+				const modelFull = safeNonEmptyStr(worker.model, "default");
+				const owner = safeNonEmptyStr(worker.owner, "coordinator");
+				contentLines.push(
+					`  ${theme.fg("muted", "Model:")} ${modelFull}   ${theme.fg("muted", "Owner:")} ${owner}`,
+				);
+				const wsMode = safeNonEmptyStr(worker.workspaceMode, "inherit");
+				const wsPath = safeStr(worker.workspacePath);
+				const wsBranch =
+					typeof worker.branch === "string" && worker.branch
+						? ` (${worker.branch})`
+						: "";
+				contentLines.push(
+					`  ${theme.fg("muted", "Workspace:")} ${wsMode}${wsBranch}${wsPath ? ` · ${theme.fg("dim", wsPath)}` : ""}`,
+				);
+				const channels = safeArray<unknown>(worker.channels)
+					.filter((c): c is string => typeof c === "string" && c.length > 0)
+					.map((c) => `#${c}`);
+				contentLines.push(
+					`  ${theme.fg("muted", "Channels:")} ${theme.fg("accent", channels.length > 0 ? channels.join(", ") : "#main")}   ${theme.fg("muted", "Last seq:")} #${worker.lastSeq ?? 0}`,
+				);
+				if (typeof worker.lastActivity === "string" && worker.lastActivity) {
+					contentLines.push(
+						`  ${theme.fg("muted", "Activity:")} ${worker.lastActivity}`,
+					);
+				}
+				if (typeof worker.error === "string" && worker.error) {
+					for (const el of wrapTextWithAnsi(
+						theme.fg("error", `Error: ${worker.error}`),
+						wrapWidth,
+					)) {
+						contentLines.push(`  ${el}`);
+					}
+				}
+			} else {
+				const chs = safeArray<{ name?: unknown }>(snapshot?.channels)
+					.filter((c) => typeof c?.name === "string" && c.name)
+					.map((c) => `#${c.name}`);
+				contentLines.push(
+					`  ${theme.fg("muted", "Role:")} Swarm Coordinator`,
+				);
+				contentLines.push(
+					`  ${theme.fg("muted", "Board:")} #${snapshot?.head ?? 0} · ${posts.length} post(s) · ${workers.length} worker(s)`,
+				);
+				contentLines.push(
+					`  ${theme.fg("muted", "Channels:")} ${theme.fg("accent", chs.length > 0 ? chs.join(", ") : "#main")}`,
+				);
+			}
+
+			contentLines.push("");
+			contentLines.push(`  ${theme.fg("muted", theme.bold("Activity Log"))}`);
+
+			const entries = safeArray<WorkerLogEntry>(getWorkerLog(selectedMember)).filter(
+				(e): e is WorkerLogEntry => Boolean(e && typeof e === "object"),
+			);
+			if (entries.length === 0) {
+				contentLines.push(`  ${theme.fg("dim", "No activity logged yet.")}`);
+			} else {
+				for (const entry of entries) {
+					const t = theme.fg("dim", formatTimeHMS(entry.time));
+					const k =
+						entry.kind === "error"
+							? theme.fg("error", "[err] ")
+							: entry.kind === "tool"
+								? theme.fg("accent", "[tool]")
+								: entry.kind === "message"
+									? colorizeRgb(GREEN_DONE, "[msg] ")
+									: theme.fg("muted", "[info]");
+					const prefix = `  ${t} ${k} `;
+					const prefixW = visibleWidth(prefix);
+					const logWrapW = Math.max(8, width - prefixW);
+					const entryText =
+						entry.kind === "error"
+							? theme.fg("error", safeStr(entry.text))
+							: safeStr(entry.text);
+					const wrapped = wrapTextWithAnsi(entryText, logWrapW);
+					if (wrapped.length === 0) {
+						contentLines.push(prefix);
+					} else {
+						contentLines.push(`${prefix}${wrapped[0]}`);
+						const indent = " ".repeat(prefixW);
+						for (let i = 1; i < wrapped.length; i++) {
+							contentLines.push(`${indent}${wrapped[i]}`);
+						}
+					}
+				}
+			}
+		} else {
+			if (!selectedPost) {
+				headerBase = `${colorizeRgb(BLUE_ACCENT, "Message (zoomed)", true)} ${theme.fg("dim", "· no post selected")}`;
+				footerSubject = "No posts on the board yet";
+				contentLines.push(`  ${theme.fg("muted", "No post selected.")}`);
+			} else {
+				const postText = safeStr(selectedPost.text);
+				const postAgent = safeNonEmptyStr(selectedPost.agent, "unknown");
+				const postChannel = safeNonEmptyStr(selectedPost.channel, "main");
+				const isDone = /\[done\]/i.test(postText);
+				const doneTag = isDone
+					? ` ${colorizeRgb(GREEN_DONE, "[done]", true)}`
+					: "";
+				headerBase = `${colorizeRgb(BLUE_ACCENT, "Message (zoomed)", true)} ${theme.fg("dim", "·")} ${theme.fg("muted", `#${selectedPost.seq ?? 0}`)} ${colorizeWorker(postAgent, postAgent, true)}${doneTag} ${theme.fg("dim", "·")} ${theme.fg("muted", formatTimeHMS(selectedPost.time))} ${theme.fg("dim", "·")} ${theme.fg("accent", `#${postChannel}`)}`;
+
+				const rel = formatRelativeTime(selectedPost.time);
+				const relPart = rel ? `, ${rel}` : "";
+				footerSubject = `Post ${selectedIdx + 1}/${posts.length} (seq #${selectedPost.seq ?? 0} by ${postAgent} at ${formatTimeHMS(selectedPost.time)}${relPart})`;
+
+				const paragraphs = postText.split(/\r?\n/);
+				for (const para of paragraphs) {
+					if (para.length === 0) {
+						contentLines.push("");
+						continue;
+					}
+					const highlighted = highlightBody(para, theme, knownWorkers);
+					const wrapped = wrapTextWithAnsi(highlighted, wrapWidth);
+					for (const wl of wrapped) {
+						contentLines.push(`  ${wl}`);
+					}
+				}
+			}
+		}
+
+		const totalLines = contentLines.length;
+		const maxScroll = Math.max(0, totalLines - bodyHeight);
+		lastZoomMaxScroll = maxScroll;
+		if (zoomScrollOffset > maxScroll) zoomScrollOffset = maxScroll;
+		if (zoomScrollOffset < 0) zoomScrollOffset = 0;
+
+		const visible = contentLines.slice(
+			zoomScrollOffset,
+			zoomScrollOffset + bodyHeight,
+		);
+		const startLine = totalLines === 0 ? 0 : zoomScrollOffset + 1;
+		const endLine = Math.min(totalLines, zoomScrollOffset + visible.length);
+		const rangeText = `lines ${startLine}-${endLine} of ${totalLines}`;
+
+		while (visible.length < bodyHeight) visible.push("");
+
+		const headerLine = clipWidth(
+			`${headerBase} ${theme.fg("dim", "·")} ${theme.fg("dim", rangeText)}`,
+			width,
+		);
+		const footerStatus = clipWidth(
+			theme.fg("muted", `${footerSubject} · ${rangeText}`),
+			width,
+		);
+		const zoomHint = [
+			`${theme.bold("↑/↓")} ${theme.fg("dim", "scroll")}`,
+			`${theme.bold("←/→")} ${theme.fg("dim", "prev/next")}`,
+			`${theme.bold("z/esc")} ${theme.fg("dim", "back to board")}`,
+		].join(theme.fg("dim", " · "));
+
+		const out: string[] = [
+			headerLine,
+			rule,
+			...visible.map((l) => clipWidth(l, width)),
+			rule,
+			footerStatus,
+			clipWidth(`  ${zoomHint}`, width),
+		];
+		return out;
 	}
 
 	const component: Component & { dispose(): void } = {
@@ -1109,26 +1441,37 @@ export function createSwarmBoardComponent(
 			const selectedIdx = resolveSelectedPostIndex(posts);
 			const selectedPost = selectedIdx >= 0 ? posts[selectedIdx] : undefined;
 
-			const termRows = tui.terminal?.rows ?? 40;
-			const targetHeight = Math.max(20, Math.floor(termRows * 0.88));
+			const rawRows =
+				(tui as { terminal?: { rows?: number } })?.terminal?.rows ??
+				process.stdout?.rows ??
+				32;
+			const targetHeight = Math.max(16, rawRows);
+
+			if (zoomed) {
+				return buildZoomedView(
+					snapshot,
+					posts,
+					selectedIdx,
+					selectedPost,
+					safeWidth,
+					targetHeight,
+				);
+			}
+
 			const rule = theme.fg("borderMuted", "─".repeat(safeWidth));
 
 			const headerLines = buildHeaderSection(snapshot, safeWidth);
 			const footerLines = buildFooterSection(posts, selectedIdx, safeWidth);
 
-			// Budget vertical space cleanly across Overview, Roster, Posts, and Detail
-			const showOverview = targetHeight >= 24;
+			// Budget vertical space dynamically so the board fills targetHeight cleanly
+			const showOverview = targetHeight >= 22;
 			const overviewMax = showOverview ? (snapshot.plan ? 6 : 1) : 0;
 			const overviewLines = showOverview
 				? buildOverviewSection(snapshot, safeWidth, overviewMax)
 				: [];
 
-			const rosterCardRows = targetHeight >= 34 ? 2 : 1;
+			const rosterCardRows = targetHeight >= 32 ? 2 : 1;
 			const rosterLines = buildRosterSection(snapshot, safeWidth, rosterCardRows);
-
-			const detailLinesBudget = showDetail
-				? Math.max(3, Math.min(6, Math.floor(targetHeight * 0.16)))
-				: 0;
 
 			// Count fixed lines + thin horizontal rules
 			const ruleCount =
@@ -1138,15 +1481,21 @@ export function createSwarmBoardComponent(
 				(showDetail ? 1 : 0) + // after posts
 				1; // before footer
 
-			const usedLines =
+			const fixedLines =
 				headerLines.length +
 				overviewLines.length +
 				rosterLines.length +
-				detailLinesBudget +
 				footerLines.length +
 				ruleCount;
 
-			const postsLinesBudget = Math.max(4, targetHeight - usedLines);
+			const remaining = Math.max(showDetail ? 8 : 4, targetHeight - fixedLines);
+			const detailLinesBudget = showDetail
+				? Math.max(4, Math.floor(remaining * 0.35))
+				: 0;
+			const postsLinesBudget = showDetail
+				? Math.max(4, remaining - detailLinesBudget)
+				: Math.max(4, remaining);
+
 			const postsLines = buildPostsSection(
 				snapshot,
 				posts,
@@ -1172,6 +1521,11 @@ export function createSwarmBoardComponent(
 				out.push(rule);
 				out.push(...detailLines);
 			}
+			// Anchor footer cleanly at the bottom of targetHeight
+			const footerBlockLen = 1 + footerLines.length;
+			while (out.length + footerBlockLen < targetHeight) {
+				out.push("");
+			}
 			out.push(rule);
 			out.push(...footerLines);
 
@@ -1194,8 +1548,78 @@ export function createSwarmBoardComponent(
 				return;
 			}
 
+			if (zoomed) {
+				if (matchesKey(data, Key.escape) || matchesKey(data, "z")) {
+					zoomed = false;
+					zoomScrollOffset = 0;
+					tui.requestRender();
+					return;
+				}
+				if (matchesKey(data, "q")) {
+					done();
+					return;
+				}
+				if (matchesKey(data, Key.tab) || matchesKey(data, Key.shift("tab"))) {
+					focusedPane = focusedPane === "posts" ? "roster" : "posts";
+					zoomScrollOffset = 0;
+					tui.requestRender();
+					return;
+				}
+				if (matchesKey(data, Key.up) || matchesKey(data, "k")) {
+					zoomScrollOffset = Math.max(0, zoomScrollOffset - 1);
+					tui.requestRender();
+					return;
+				}
+				if (matchesKey(data, Key.down) || matchesKey(data, "j")) {
+					zoomScrollOffset = Math.min(lastZoomMaxScroll, zoomScrollOffset + 1);
+					tui.requestRender();
+					return;
+				}
+				if (matchesKey(data, Key.pageUp) || matchesKey(data, Key.ctrl("u"))) {
+					zoomScrollOffset = Math.max(0, zoomScrollOffset - PAGE_SCROLL_STEP);
+					tui.requestRender();
+					return;
+				}
+				if (matchesKey(data, Key.pageDown) || matchesKey(data, Key.ctrl("d"))) {
+					zoomScrollOffset = Math.min(
+						lastZoomMaxScroll,
+						zoomScrollOffset + PAGE_SCROLL_STEP,
+					);
+					tui.requestRender();
+					return;
+				}
+				if (matchesKey(data, Key.home)) {
+					zoomScrollOffset = 0;
+					tui.requestRender();
+					return;
+				}
+				if (matchesKey(data, Key.end)) {
+					zoomScrollOffset = lastZoomMaxScroll;
+					tui.requestRender();
+					return;
+				}
+				if (matchesKey(data, Key.left) || matchesKey(data, "[")) {
+					zoomScrollOffset = 0;
+					moveSelection(-1);
+					return;
+				}
+				if (matchesKey(data, Key.right) || matchesKey(data, "]")) {
+					zoomScrollOffset = 0;
+					moveSelection(1);
+					return;
+				}
+				return;
+			}
+
 			if (matchesKey(data, Key.escape) || matchesKey(data, "q")) {
 				done();
+				return;
+			}
+
+			if (matchesKey(data, "z")) {
+				zoomed = true;
+				zoomScrollOffset = 0;
+				tui.requestRender();
 				return;
 			}
 

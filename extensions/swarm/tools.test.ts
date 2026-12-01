@@ -1,7 +1,11 @@
 import * as assert from "node:assert/strict";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { describe, it } from "node:test";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { SwarmBoard } from "./board.ts";
+import swarmExtension from "./index.ts";
 import {
 	type ModelLike,
 	type ModelRegistryLike,
@@ -421,5 +425,448 @@ describe("createSwarmTools", () => {
 		assert.deepEqual(abortRes.messages, []);
 
 		await manager.disposeAll();
+	});
+
+	it("strictly validates runtime parameter types and rejects null/invalid inputs cleanly", async () => {
+		const board = new SwarmBoard({ title: "Initial Title" });
+		const manager = new SwarmManager({
+			board,
+			cwd: "/tmp/repo",
+			sessionFactory: async (args) => new MockWorkerSession(args),
+		});
+
+		const coordTools = createSwarmTools("coordinator", () => manager);
+
+		// Null / non-object params
+		const nullParams = await execTool(coordTools, "swarm", null as any);
+		assert.equal(nullParams.ok, false);
+		assert.match(nullParams.error, /JSON object/i);
+
+		// swarm title: null, undefined, empty, non-string must be rejected without mutating board title
+		for (const badTitle of [
+			{ action: "title", title: null },
+			{ action: "title" },
+			{ action: "title", title: "   " },
+			{ action: "title", title: 123 },
+			{ action: "title", title: { text: "obj" } },
+		]) {
+			const res = await execTool(coordTools, "swarm", badTitle as any);
+			assert.equal(res.ok, false, `Expected error for ${JSON.stringify(badTitle)}`);
+			assert.match(res.error, /title/i);
+		}
+		assert.equal(board.getTitle(), "Initial Title");
+
+		// swarm add: invalid param types
+		for (const badAdd of [
+			{ action: "add", name: null, brief: "do work" },
+			{ action: "add", name: "dev", brief: null },
+			{ action: "add", name: "dev", brief: 42 },
+			{ action: "add", name: "dev", brief: "do work", n: 0 },
+			{ action: "add", name: "dev", brief: "do work", n: 1.5 },
+			{ action: "add", name: "dev", brief: "do work", n: "2" },
+			{ action: "add", name: "dev", brief: "do work", tasks: "not-array" },
+			{ action: "add", name: "dev", brief: "do work", tasks: [null] },
+			{ action: "add", name: "dev", brief: "do work", workspace: "invalid" },
+			{ action: "add", name: "dev", brief: "do work", channels: [123] },
+			{ action: "add", name: "dev", brief: "do work", model: null },
+			{ action: "add", name: "dev", brief: "do work", channel: null },
+		]) {
+			const res = await execTool(coordTools, "swarm", badAdd as any);
+			assert.equal(res.ok, false, `Expected error for ${JSON.stringify(badAdd)}`);
+		}
+		assert.equal(manager.getWorkers().length, 0);
+
+		// swarm models / model / kill / channel invalid types
+		assert.equal(
+			(await execTool(coordTools, "swarm", { action: "models", all: "yes" } as any)).ok,
+			false,
+		);
+		assert.equal(
+			(await execTool(coordTools, "swarm", { action: "model", name: null } as any)).ok,
+			false,
+		);
+		assert.equal(
+			(await execTool(coordTools, "swarm", { action: "kill", name: null } as any)).ok,
+			false,
+		);
+		assert.equal(
+			(await execTool(coordTools, "swarm", { action: "channel", op: null } as any)).ok,
+			false,
+		);
+		assert.equal(
+			(await execTool(coordTools, "swarm", { action: "channel", op: "create", channel: null } as any)).ok,
+			false,
+		);
+
+		// post_message invalid types
+		assert.equal(
+			(await execTool(coordTools, "post_message", { text: null } as any)).ok,
+			false,
+		);
+		assert.equal(
+			(await execTool(coordTools, "post_message", { text: 123 } as any)).ok,
+			false,
+		);
+		assert.equal(
+			(await execTool(coordTools, "post_message", { text: "hi", channel: null } as any)).ok,
+			false,
+		);
+
+		// read_board invalid types
+		for (const badRead of [
+			{ status: "true" },
+			{ since: -1 },
+			{ since: "0" },
+			{ limit: Number.NaN },
+			{ seqs: "1" },
+			{ seqs: [0] },
+			{ channel: null },
+		]) {
+			const res = await execTool(coordTools, "read_board", badRead as any);
+			assert.equal(res.ok, false, `Expected error for ${JSON.stringify(badRead)}`);
+		}
+
+		// swarm_wait invalid types
+		for (const badWait of [
+			{},
+			{ since: null },
+			{ since: -1 },
+			{ since: "0" },
+			{ since: 0, mentions_only: "false" },
+			{ since: 0, timeout_ms: -5 },
+			{ since: 0, channel: 123 },
+		]) {
+			const res = await execTool(coordTools, "swarm_wait", badWait as any);
+			assert.equal(res.ok, false, `Expected error for ${JSON.stringify(badWait)}`);
+		}
+
+		await manager.disposeAll();
+	});
+});
+
+describe("swarm extension wiring (index.ts)", () => {
+	it("guards /swarm board, /swarm, and alt+s when inactive and tracks coordinator working/waiting state", async () => {
+		const tmpCwd = await fs.mkdtemp(path.join(os.tmpdir(), "pi-swarm-ext-"));
+		try {
+			const commands = new Map<string, any>();
+			const shortcuts = new Map<string, any>();
+			const handlers = new Map<string, Array<(...args: any[]) => any>>();
+			const sentMessages: Array<{ content: string; opts?: any }> = [];
+
+			const mockPi = {
+				registerTool: () => {},
+				registerCommand: (name: string, def: any) => commands.set(name, def),
+				registerShortcut: (key: string, def: any) => shortcuts.set(key, def),
+				on: (event: string, fn: (...args: any[]) => any) => {
+					const list = handlers.get(event) ?? [];
+					list.push(fn);
+					handlers.set(event, list);
+					return () => {};
+				},
+				sendUserMessage: (content: string, opts?: any) => {
+					sentMessages.push({ content, opts });
+				},
+			};
+
+			swarmExtension(mockPi as any);
+
+			const notifications: Array<{ msg: string; type?: string }> = [];
+			let customOpened = 0;
+			let lastRenderedCoordState: string | undefined;
+
+			const mockCtx = {
+				cwd: tmpCwd,
+				hasUI: true,
+				model: { provider: "anthropic", id: "claude-sonnet-4" },
+				modelRegistry: createMockRegistry(),
+				sessionManager: {
+					getSessionId: () => "sess-1",
+					getSessionFile: () => undefined,
+				},
+				isIdle: () => true,
+				ui: {
+					notify: (msg: string, type?: string) => {
+						notifications.push({ msg, type });
+					},
+					setStatus: () => {},
+					custom: async (factory: any) => {
+						customOpened++;
+						const fakeTheme = {
+							fg: (_c: string, t: string) => t,
+							bg: (_c: string, t: string) => t,
+							bold: (t: string) => t,
+						};
+						const comp = factory(
+							{ requestRender: () => {} },
+							fakeTheme,
+							{},
+							() => {},
+						);
+						const lines = comp.render(120);
+						const joined = lines.join("\n");
+						if (joined.includes("● working")) {
+							lastRenderedCoordState = "working";
+						} else if (joined.includes("○ waiting")) {
+							lastRenderedCoordState = "waiting";
+						}
+						comp.dispose?.();
+					},
+				},
+			};
+
+			const swarmCmd = commands.get("swarm");
+			const altS = shortcuts.get("alt+s");
+			assert.ok(swarmCmd && altS);
+
+			// Inactive session: alt+s, /swarm board, and /swarm (no args) must NOT open overlay
+			await altS.handler(mockCtx);
+			await swarmCmd.handler("board", mockCtx);
+			await swarmCmd.handler("", mockCtx);
+
+			assert.equal(customOpened, 0);
+			assert.equal(notifications.length, 3);
+			for (const n of notifications) {
+				assert.match(n.msg, /No active swarm in this session/i);
+			}
+			await assert.rejects(() => fs.access(path.join(tmpCwd, ".pi", "swarm")));
+
+			// Simulate agent_start before swarm starts -> initialCoordinatorState should be "working"
+			for (const fn of handlers.get("agent_start") ?? []) {
+				await fn({}, mockCtx);
+			}
+
+			// Start swarm via `/swarm <task>`
+			await swarmCmd.handler("Build the feature", mockCtx);
+			assert.equal(sentMessages.length, 1);
+			assert.equal(sentMessages[0].content, "Build the feature");
+
+			// Now alt+s opens the board and shows coordinator as "working"
+			await altS.handler(mockCtx);
+			assert.equal(customOpened, 1);
+			assert.equal(lastRenderedCoordState, "working");
+
+			// agent_end transitions coordinator to "waiting"
+			for (const fn of handlers.get("agent_end") ?? []) {
+				await fn({}, mockCtx);
+			}
+			await swarmCmd.handler("board", mockCtx);
+			assert.equal(customOpened, 2);
+			assert.equal(lastRenderedCoordState, "waiting");
+
+			// Cleanup via session_shutdown
+			for (const fn of handlers.get("session_shutdown") ?? []) {
+				await fn({}, mockCtx);
+			}
+		} finally {
+			await fs.rm(tmpCwd, { recursive: true, force: true }).catch(() => {});
+		}
+	});
+
+	it("hides /swarm autocomplete when inactive and activates swarm via direct tool call (/skill:swarm safety net)", async () => {
+		const tmpCwd = await fs.mkdtemp(path.join(os.tmpdir(), "pi-swarm-skill-"));
+		try {
+			const registeredTools = new Map<string, ToolDefinition>();
+			const commands = new Map<string, any>();
+			const shortcuts = new Map<string, any>();
+			const handlers = new Map<string, Array<(...args: any[]) => any>>();
+
+			const mockPi = {
+				registerTool: (tool: ToolDefinition) =>
+					registeredTools.set(tool.name, tool),
+				registerCommand: (name: string, def: any) => commands.set(name, def),
+				registerShortcut: (key: string, def: any) => shortcuts.set(key, def),
+				on: (event: string, fn: (...args: any[]) => any) => {
+					const list = handlers.get(event) ?? [];
+					list.push(fn);
+					handlers.set(event, list);
+					return () => {};
+				},
+				sendUserMessage: () => {},
+			};
+
+			swarmExtension(mockPi as any);
+
+			const swarmCmd = commands.get("swarm");
+			const altS = shortcuts.get("alt+s");
+			const swarmTool = registeredTools.get("swarm")!;
+			assert.ok(swarmCmd && altS && swarmTool);
+
+			assert.equal(
+				swarmCmd.description,
+				"Start a swarm (/swarm <task>), or manage an active swarm (board | status | stop)",
+			);
+
+			// Before swarm is active: getArgumentCompletions must return null
+			assert.equal(swarmCmd.getArgumentCompletions(""), null);
+			assert.equal(swarmCmd.getArgumentCompletions("b"), null);
+
+			const statusHistory: Array<string | undefined> = [];
+			let customOpened = 0;
+
+			const mockCtx = {
+				cwd: tmpCwd,
+				hasUI: true,
+				model: { provider: "anthropic", id: "claude-sonnet-4" },
+				modelRegistry: createMockRegistry(),
+				sessionManager: {
+					getSessionId: () => "sess-skill",
+					getSessionFile: () => undefined,
+				},
+				isIdle: () => true,
+				ui: {
+					notify: () => {},
+					setStatus: (_key: string, text: string | undefined) => {
+						statusHistory.push(text);
+					},
+					custom: async (factory: any) => {
+						customOpened++;
+						const fakeTheme = {
+							fg: (_c: string, t: string) => t,
+							bg: (_c: string, t: string) => t,
+							bold: (t: string) => t,
+						};
+						const comp = factory(
+							{ requestRender: () => {} },
+							fakeTheme,
+							{},
+							() => {},
+						);
+						comp.dispose?.();
+					},
+				},
+			};
+
+			// Invoke swarm tool directly (simulating /skill:swarm <task>)
+			const res = await swarmTool.execute(
+				"call-title",
+				{ action: "title", title: "Skill Swarm" } as never,
+				undefined,
+				undefined,
+				mockCtx as never,
+			);
+			const parsed = JSON.parse((res.content[0] as { text: string }).text);
+			assert.equal(parsed.ok, true);
+			assert.equal(parsed.title, "Skill Swarm");
+
+			// Status bar updated with 🐝 swarm
+			assert.ok(
+				statusHistory.some((s) => typeof s === "string" && s.includes("🐝 swarm")),
+				`Expected status bar update, got: ${JSON.stringify(statusHistory)}`,
+			);
+
+			// Autocomplete now returns board / status / stop
+			const allCompletions = swarmCmd.getArgumentCompletions("");
+			assert.ok(Array.isArray(allCompletions));
+			assert.deepEqual(
+				allCompletions.map((c: { value: string }) => c.value),
+				["board", "status", "stop"],
+			);
+			const bCompletions = swarmCmd.getArgumentCompletions("b");
+			assert.deepEqual(
+				bCompletions.map((c: { value: string }) => c.value),
+				["board"],
+			);
+
+			// Alt+S and /swarm board now open the live board overlay
+			await altS.handler(mockCtx);
+			await swarmCmd.handler("board", mockCtx);
+			assert.equal(customOpened, 2);
+
+			// Cleanup via session_shutdown
+			for (const fn of handlers.get("session_shutdown") ?? []) {
+				await fn({}, mockCtx);
+			}
+		} finally {
+			await fs.rm(tmpCwd, { recursive: true, force: true }).catch(() => {});
+		}
+	});
+
+	it("restores swarm on session_start when board.jsonl or workers.json exists and preserves files on session_shutdown", async () => {
+		const tmpCwd = await fs.mkdtemp(path.join(os.tmpdir(), "pi-swarm-resume-"));
+		try {
+			const storageDir = path.join(tmpCwd, ".pi", "swarm", "sess-resume");
+			await fs.mkdir(storageDir, { recursive: true });
+			const workersFile = path.join(storageDir, "workers.json");
+			await fs.writeFile(workersFile, "[]\n", "utf8");
+
+			const commands = new Map<string, any>();
+			const shortcuts = new Map<string, any>();
+			const handlers = new Map<string, Array<(...args: any[]) => any>>();
+
+			const mockPi = {
+				registerTool: () => {},
+				registerCommand: (name: string, def: any) => commands.set(name, def),
+				registerShortcut: (key: string, def: any) => shortcuts.set(key, def),
+				on: (event: string, fn: (...args: any[]) => any) => {
+					const list = handlers.get(event) ?? [];
+					list.push(fn);
+					handlers.set(event, list);
+					return () => {};
+				},
+				sendUserMessage: () => {},
+			};
+
+			swarmExtension(mockPi as any);
+
+			const statusHistory: Array<string | undefined> = [];
+			let customOpened = 0;
+
+			const mockCtx = {
+				cwd: tmpCwd,
+				hasUI: true,
+				model: { provider: "anthropic", id: "claude-sonnet-4" },
+				modelRegistry: createMockRegistry(),
+				sessionManager: {
+					getSessionId: () => "sess-resume",
+					getSessionFile: () => undefined,
+				},
+				isIdle: () => true,
+				ui: {
+					notify: () => {},
+					setStatus: (_key: string, text: string | undefined) => {
+						statusHistory.push(text);
+					},
+					custom: async (factory: any) => {
+						customOpened++;
+						const fakeTheme = {
+							fg: (_c: string, t: string) => t,
+							bg: (_c: string, t: string) => t,
+							bold: (t: string) => t,
+						};
+						const comp = factory(
+							{ requestRender: () => {} },
+							fakeTheme,
+							{},
+							() => {},
+						);
+						comp.dispose?.();
+					},
+				},
+			};
+
+			// Trigger session_start with only workers.json present
+			for (const fn of handlers.get("session_start") ?? []) {
+				await fn({}, mockCtx);
+			}
+
+			// Status bar updated, autocomplete active, and Alt+S opens board immediately
+			assert.ok(
+				statusHistory.some((s) => typeof s === "string" && s.includes("🐝 swarm")),
+			);
+			const completions = commands.get("swarm").getArgumentCompletions("");
+			assert.ok(Array.isArray(completions) && completions.length === 3);
+
+			await shortcuts.get("alt+s").handler(mockCtx);
+			assert.equal(customOpened, 1);
+
+			// session_shutdown clears status bar but preserves workers.json on disk
+			for (const fn of handlers.get("session_shutdown") ?? []) {
+				await fn({}, mockCtx);
+			}
+			assert.equal(statusHistory.at(-1), undefined);
+			await fs.access(workersFile);
+		} finally {
+			await fs.rm(tmpCwd, { recursive: true, force: true }).catch(() => {});
+		}
 	});
 });

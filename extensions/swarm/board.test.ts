@@ -62,6 +62,22 @@ describe("SwarmBoard messages, seq numbering, and title", () => {
 		);
 		assert.equal(board.getHead(), 0);
 	});
+
+	it("rejects null, undefined, empty, and non-string titles in setTitle", () => {
+		const board = new SwarmBoard({ title: null as unknown as string });
+		assert.equal(board.getTitle(), "");
+
+		board.setTitle("  Valid Title  ");
+		assert.equal(board.getTitle(), "Valid Title");
+
+		for (const bad of [null, undefined, "", "   ", 123, {}]) {
+			assert.throws(
+				() => board.setTitle(bad as unknown as string),
+				/non-empty string/i,
+			);
+		}
+		assert.equal(board.getTitle(), "Valid Title");
+	});
 });
 
 describe("SwarmBoard channels", () => {
@@ -197,6 +213,146 @@ describe("SwarmBoard JSONL persistence and readPlan", () => {
 			};
 			fs.writeFileSync(planPath, JSON.stringify(plan), "utf8");
 			assert.deepEqual(board.readPlan(), plan);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("ignores corrupt or non-string title records during JSONL replay", () => {
+		const dir = makeTempDir();
+		try {
+			const b1 = new SwarmBoard({ storageDir: dir });
+			b1.setTitle("Safe Title");
+
+			const boardFile = path.join(dir, "board.jsonl");
+			fs.appendFileSync(
+				boardFile,
+				[
+					JSON.stringify({ type: "title", title: null }),
+					JSON.stringify({ type: "title", title: 42 }),
+					JSON.stringify({ type: "title", title: "   " }),
+					JSON.stringify({ type: "title" }),
+				].join("\n") + "\n",
+				"utf8",
+			);
+
+			const b2 = new SwarmBoard({ storageDir: dir });
+			assert.equal(b2.getTitle(), "Safe Title");
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("normalizes malformed plan.json entries with null titles, tasks, and threads", () => {
+		const dir = makeTempDir();
+		try {
+			const board = new SwarmBoard({ storageDir: dir });
+			const planPath = path.join(dir, "plan.json");
+
+			fs.writeFileSync(
+				planPath,
+				JSON.stringify({
+					goal: "Harden swarm",
+					tasks: [
+						null,
+						"not-an-object",
+						{ id: null, title: null, status: "bogus", owner: null, notes: 123 },
+						{ id: "t2", title: "Fix crash", status: "done", owner: "board-dev" },
+					],
+					threads: [
+						null,
+						{
+							title: null,
+							status: "invalid",
+							participants: ["board-dev", null, 5, ""],
+							tasks: [null, "Subtask A", { id: null, title: null, status: "done" }],
+						},
+					],
+					updatedAt: null,
+				}),
+				"utf8",
+			);
+
+			const normalized = board.readPlan();
+			assert.ok(normalized);
+			assert.equal(normalized.goal, "Harden swarm");
+			assert.equal(normalized.updatedAt, undefined);
+			assert.deepEqual(normalized.tasks, [
+				{ id: "task-3", title: "Untitled task", status: "pending" },
+				{ id: "t2", title: "Fix crash", status: "done", owner: "board-dev" },
+			]);
+			assert.deepEqual(normalized.threads, [
+				{
+					title: "Untitled thread",
+					participants: ["board-dev"],
+					tasks: [
+						{ id: "task-2", title: "Subtask A", status: "pending" },
+						{ id: "task-3", title: "Untitled task", status: "done" },
+					],
+				},
+			]);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("preserves canonical plan.json shape and falls back to thread.topic when title is missing", () => {
+		const dir = makeTempDir();
+		try {
+			const board = new SwarmBoard({ storageDir: dir });
+			const planPath = path.join(dir, "plan.json");
+
+			const canonical = {
+				goal: {
+					title: "Ship Pi Swarm v1",
+					line: "Align board, manager, TUI, and skill.",
+				},
+				tasks: {
+					"board-dev": "Harden board.ts and readPlan()",
+					"wiring-dev": "Update SKILL.md and prompts",
+					"bad-entry": null,
+				},
+				threads: [
+					{
+						id: "t-core",
+						title: "Core Board & Wiring",
+						goal: "Stabilize board persistence and coordinator instructions.",
+						tasks: ["board-dev", "wiring-dev", null, ""],
+					},
+					{
+						id: "t-legacy",
+						topic: "Legacy Topic Fallback",
+						tasks: ["tui-dev"],
+					},
+				],
+			};
+
+			fs.writeFileSync(planPath, JSON.stringify(canonical), "utf8");
+			const parsed = board.readPlan() as unknown as Record<string, unknown>;
+			assert.ok(parsed);
+			assert.deepEqual(parsed, {
+				goal: {
+					title: "Ship Pi Swarm v1",
+					line: "Align board, manager, TUI, and skill.",
+				},
+				tasks: {
+					"board-dev": "Harden board.ts and readPlan()",
+					"wiring-dev": "Update SKILL.md and prompts",
+				},
+				threads: [
+					{
+						id: "t-core",
+						title: "Core Board & Wiring",
+						goal: "Stabilize board persistence and coordinator instructions.",
+						tasks: ["board-dev", "wiring-dev"],
+					},
+					{
+						id: "t-legacy",
+						title: "Legacy Topic Fallback",
+						tasks: ["tui-dev"],
+					},
+				],
+			});
 		} finally {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}

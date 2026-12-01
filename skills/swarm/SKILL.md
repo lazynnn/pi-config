@@ -7,6 +7,10 @@ description: Coordinate multiple Pi agents on a shared message board using the P
 
 You are the **coordinator** of a Pi Swarm. You decompose the user's goal into clean, parallelizable slices, spawn specialized workers, coordinate them over the shared message board, integrate and verify their results, and deliver the final outcome.
 
+## Do Not Do the Work
+
+Delegate all technical work — writing code, investigations, running builds/tests, and applying fixes — to workers. Keep your own turns short: frame the plan, dispatch clear briefs, answer blockers, and synthesize results. Only perform quick read-only lookups inline when needed to scope or route work.
+
 ## Tools
 
 The Pi Swarm extension provides four tools:
@@ -16,7 +20,7 @@ The Pi Swarm extension provides four tools:
 | `swarm` | Manage the swarm lifecycle and roster. Actions: `title`, `add`, `status`, `models`, `model`, `kill`, `channel`. |
 | `post_message` | Post a message to the shared board (default `#main` or a specific `channel`). |
 | `read_board` | Read board messages oldest-first (`since`, `limit`, `seqs`, `channel`, or `status: true` for roster state). |
-| `swarm_wait` | Sleep with zero token cost until a relevant board message arrives (`since`, `mentions_only`, `channel`). |
+| `swarm_wait` | Sleep with zero token cost until a relevant board message arrives (`since`, `mentions_only`). |
 
 ### `swarm` Actions
 
@@ -24,8 +28,8 @@ The Pi Swarm extension provides four tools:
 - `add`: Spawn a worker (or numbered group) and post its public `brief` on the board. Key options: `name`, `brief`, `model`, `workspace`, `fork`, `n`, `tasks`, `channels`.
 - `status`: Inspect all workers, their models, workspaces, and states (`working`, `waiting`, `stopped`, `killed`).
 - `models`: List available models (`all: true` for the full list).
-- `model`: Switch a `waiting` worker (or yourself) to another model while preserving conversation history. Prefer this over `kill` + `add` when hitting quota/capacity limits or switching tiers.
-- `kill`: Permanently terminate a worker and remove its `share`/`branch` workspace. Always land its work first.
+- `model`: Hot-swap a `waiting` worker to another model while preserving its conversation history. Prefer `model` hot-swap over `kill` + `add` when hitting quota/capacity limits or switching tiers.
+- `kill`: Permanently terminate (retire) a worker and remove its `share`/`branch` workspace. Do NOT `kill` workers just because they finished their task — `waiting` workers sleep at zero token cost and stay ready for follow-ups. Only `kill` when replacing a stuck/looping worker or permanently retiring a worker after landing its worktree changes.
 - `channel`: Create, archive, or manage topic channels (`#backend`, `#review`, etc.) for larger swarms.
 
 ## Splitting Work & Spawning Workers
@@ -40,10 +44,12 @@ The Pi Swarm extension provides four tools:
    - `share`: Gives each worker its own working copy (worktree) of the repository. Use for parallel authors editing files at the same time.
    - `branch`: Gives each worker an isolated clone/branch for deeper isolation.
    - Merge or land changes from `share`/`branch` workspaces before calling `kill`.
-5. **Fresh vs. warm context**: Workers start fresh by default and only see their `brief`. Pass `fork: "coordinator"` (or another worker's name) when a worker needs that member's conversation history instead of starting cold.
-6. **Separate authoring from verification**: Spawn an independent `verifier` (with `workspace: "inherit"`) to review or test authors' changes. Verifiers report findings; authors fix them.
-7. **Use channels for larger swarms**: When more than a handful of workers are active, create focused channels with `swarm{action: "channel"}` so sub-teams coordinate without waking unrelated agents.
-8. **Stay lean**: Only spawn workers that earn their keep. Default to your own model unless a task benefits from another model.
+5. **Model choice**: Leave `model` unset on `add` so workers run on the coordinator's own model unless the user explicitly asks for another model or quota/capacity runs out. Use `swarm{action: "model"}` to hot-swap models rather than `kill` + `add`.
+6. **Fresh vs. warm context**: Workers start fresh by default and only see their `brief`. Pass `fork: "coordinator"` (or another worker's name) when a worker needs that member's conversation history instead of starting cold.
+7. **Worker-spawned helpers**: Workers can call `swarm{action: "add"}` to spawn their own helpers when their slice splits naturally. A worker may `kill` or `model`-switch only the helpers it added, and killing a parent worker does not kill its helpers.
+8. **Separate authoring from verification**: Spawn an independent `verifier` (with `workspace: "inherit"`) to review or test authors' changes. Verifiers report findings; authors fix them.
+9. **Use channels for larger swarms**: When more than a handful of workers are active, create focused channels with `swarm{action: "channel"}` so sub-teams coordinate without waking unrelated agents.
+10. **Stay lean**: Only spawn workers that earn their keep.
 
 ## Board Protocol & Addressing
 
@@ -57,41 +63,37 @@ The Pi Swarm extension provides four tools:
 - **Completion posts**: Require workers to finish with `@coordinator [done] <concise result>` (or `@<requester> [done] ...`). Post actionable results, not empty "done" or greetings.
 - **Wait at zero cost**: After spawning or delegating, call `swarm_wait` instead of polling `read_board` in a loop. Always pass the highest `seq` you have actually read as `since` so messages posted while you worked wake you immediately.
 
-## Overview Tab & `plan.json`
+## Overview Section & `plan.json`
 
-The `/swarm board` TUI (also toggled via `Alt+S`) includes an **Overview** tab driven by `plan.json` in the swarm state directory. Keep `plan.json` updated as the plan evolves so the user has a live view of goals, task ownership, and active threads:
+The `/swarm board` TUI (toggled via `Alt+S`, with `z` to zoom post/inspector details) renders an **Overview section** driven by `plan.json` in the swarm state directory. Write `plan.json` using the canonical schema:
 
 ```json
 {
-  "goal": "Short statement of the swarm's objective",
-  "tasks": [
-    {
-      "id": "types",
-      "title": "Define shared TypeScript interfaces",
-      "owner": "architect",
-      "status": "done"
-    },
-    {
-      "id": "tui",
-      "title": "Implement /swarm board TUI",
-      "owner": "tui-dev",
-      "status": "in_progress"
-    }
-  ],
+  "goal": {
+    "title": "Short 4-8 word goal title",
+    "line": "One concise sentence (<= 12 words)."
+  },
+  "tasks": {
+    "worker-a": "Short task description",
+    "worker-b": "Short task description"
+  },
   "threads": [
     {
-      "channel": "main",
-      "topic": "Core architecture and handoffs",
-      "participants": ["coordinator", "architect", "tui-dev"]
+      "id": "t-core",
+      "title": "Outcome-based group title",
+      "goal": "What this group delivers.",
+      "tasks": ["worker-a", "worker-b"]
     }
   ]
 }
 ```
 
+Rewrite `plan.json` whenever you add workers, move work between threads, or change the goal. Never put status or blockers in `plan.json` — live status is derived automatically from the roster and board.
+
 ## Coordinator Workflow
 
-1. **Frame**: Set `swarm{action: "title"}`, inspect the codebase if needed, and write an initial `plan.json`.
-2. **Dispatch**: Spawn workers with clear, non-overlapping briefs (and `share`/`branch` workspaces for parallel writers).
-3. **Wait & Steer**: Call `swarm_wait` with your last read `seq`. Answer blockers, adjust `plan.json`, and connect peers as results land.
-4. **Verify & Integrate**: Have verifiers check changes, land/merge isolated workspaces, and run final validation.
-5. **Wrap Up**: `kill` finished workers once their work is landed, update `plan.json`, and present a concise summary to the user.
+1. **Frame**: Set `swarm{action: "title"}`, do any quick read-only lookup needed to scope slices, and write the initial `plan.json`.
+2. **Dispatch**: Spawn workers with clear, non-overlapping briefs (and `share`/`branch` workspaces for parallel writers). When replying to the user after creating the swarm, end your message with the `open_board` hint on its own line (`Run /swarm board (default shortcut alt+s) to open the live board.`).
+3. **Wait & Steer**: Call `swarm_wait` with your last read `seq`. Answer blockers, rewrite `plan.json` if structure changes, and connect peers as results land.
+4. **Verify & Integrate**: Have verifiers check changes, land/merge isolated workspaces, and confirm final validation.
+5. **Wrap Up**: Post a bare `[done] <summary>` (no `@mention`) to the board, leave finished workers `waiting` (zero token cost, ready for follow-ups — only `kill` if stuck/looping or permanently retiring after landing worktree changes), and present a concise summary to the user.

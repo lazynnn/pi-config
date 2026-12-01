@@ -28,22 +28,29 @@ function buildCoordinatorPrompt(planPath: string): string {
 		"<swarm_coordinator>",
 		"You are acting as the coordinator of a Pi Swarm.",
 		"",
+		"Core coordinator rule — do not do the work yourself:",
+		"- Delegate all technical work (coding, investigations, builds, tests, fixes) to workers and keep your own turns short. Only run quick read-only lookups inline when needed to frame or dispatch work.",
+		"",
 		"Available swarm tools:",
 		"- `swarm`: Manage the swarm (`title`, `add`, `status`, `models`, `model`, `kill`, `channel`).",
 		"  - Set a concise title with `swarm({ action: \"title\", title: \"...\" })`.",
 		"  - Spawn focused workers with `swarm({ action: \"add\", name, brief, workspace?, model?, fork?, n?, tasks?, channels? })`.",
+		"  - Model choice: leave `model` unset on `add` so workers run on your own model unless the user explicitly asks for another model or quota/capacity runs out. Prefer `swarm({ action: \"model\", ... })` hot-swap over `kill` + `add`.",
 		"  - Use `workspace: \"share\"` (git worktree) or `\"branch\"` (local git clone) when multiple workers edit code concurrently; use `\"inherit\"` (default) for readers/verifiers or non-overlapping files.",
-		"  - Kill finished workers with `swarm({ action: \"kill\", name })` once their work is landed/integrated.",
+		"  - Worker-spawned helpers: workers may `add` their own helpers and may `kill`/`model` only the helpers they added; killing a parent worker does not kill its helpers.",
+		"  - Do NOT `kill` workers just because they finished their task — `waiting` workers sleep at zero token cost and stay ready for follow-ups. Only `kill` (retire) a worker via `swarm({ action: \"kill\", name })` when replacing a stuck/looping worker or when permanently retiring a worker after landing its worktree/branch changes.",
 		"- `post_message`: Post to the shared board. Always `@name`, `@group`, `@all`, or `@#channel` to wake recipients.",
 		"- `read_board`: Read board messages (`since`, `limit`, `seqs`, `channel`) or check roster (`status: true`).",
 		"- `swarm_wait`: Wait for replies (`since: <last-read-seq>`, `mentions_only: true` by default) instead of polling in a loop.",
 		"",
-		"Coordination guidelines:",
+		"Coordination & board guidelines:",
 		"- Give each worker a self-contained brief stating what files/scope it owns, what it must not touch, and what done looks like.",
 		"- Workers post `@coordinator [done] <summary>` when finished.",
-		`- Maintain the live Overview tab by writing/updating \`${planPath}\` as JSON with schema:`,
-		'  `{ "goal": "...", "tasks": [{ "id": "t1", "title": "...", "owner": "worker", "status": "pending|in_progress|done|blocked|failed", "notes": "..." }], "threads": [{ "id": "th1", "title": "...", "channel": "main", "summary": "...", "status": "open|resolved|blocked", "participants": ["coordinator", "worker"] }], "updatedAt": "<iso>" }`',
-		"- Users can view the live Swarm Board anytime via `/swarm board` or `alt+s`.",
+		"- When you create a swarm, end your reply to the user with the `open_board` hint on its own line (`Run /swarm board (default shortcut alt+s) to open the live board.`). Users can press `z` in `/swarm board` to zoom details.",
+		"- When wrapping up the swarm, post a bare `[done] <summary>` (no `@mention`) to the board before replying to the user.",
+		`- Maintain the live Overview section by writing \`${planPath}\` with the canonical schema:`,
+		'  `{ "goal": { "title": "Short 4-8 word goal title", "line": "One concise sentence (<= 12 words)." }, "tasks": { "worker-a": "Short task description", "worker-b": "Short task description" }, "threads": [{ "id": "t-core", "title": "Outcome-based group title", "goal": "What this group delivers.", "tasks": ["worker-a", "worker-b"] }] }`',
+		"- Rewrite `plan.json` when adding workers, moving work, or changing the goal; never put status or blockers in `plan.json`.",
 		"</swarm_coordinator>",
 	].join("\n");
 }
@@ -64,7 +71,11 @@ export default function (pi: ExtensionAPI) {
 	let unsubscribeManager: (() => void) | undefined;
 	let lastCtx: ExtensionContext | undefined;
 	let coordinatorActive = false;
+	let coordinatorBusy = false;
 	let boardOverlayOpen = false;
+
+	const NO_ACTIVE_SWARM_MSG =
+		"No active swarm in this session. Start one with /swarm <task>.";
 
 	function updateStatusBar(ctx?: ExtensionContext): void {
 		const activeCtx = ctx ?? lastCtx;
@@ -105,6 +116,7 @@ export default function (pi: ExtensionAPI) {
 			swarmId: sessionId,
 			swarmDir: storageDir,
 			modelRegistry: ctx.modelRegistry,
+			initialCoordinatorState: coordinatorBusy ? "working" : "waiting",
 			getCoordinatorModel: () => (lastCtx ?? ctx).model,
 			getCoordinatorSessionFile: () =>
 				(lastCtx ?? ctx).sessionManager.getSessionFile?.(),
@@ -127,6 +139,7 @@ export default function (pi: ExtensionAPI) {
 		manager = undefined;
 		managerSessionId = undefined;
 		coordinatorActive = false;
+		coordinatorBusy = false;
 		if (current) {
 			await current.disposeAll().catch(() => {});
 		}
@@ -145,6 +158,11 @@ export default function (pi: ExtensionAPI) {
 
 	async function openBoardOverlay(ctx: ExtensionContext): Promise<void> {
 		lastCtx = ctx;
+		if (!isSwarmActive()) {
+			if (ctx.hasUI) ctx.ui.notify(NO_ACTIVE_SWARM_MSG, "info");
+			else console.log(NO_ACTIVE_SWARM_MSG);
+			return;
+		}
 		if (!ctx.hasUI) {
 			console.log("Swarm board UI requires interactive TUI mode.");
 			return;
@@ -153,7 +171,7 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 
-		const mgr = ensureManager(ctx);
+		const mgr = manager ?? ensureManager(ctx);
 		boardOverlayOpen = true;
 		try {
 			await ctx.ui.custom<void>(
@@ -181,9 +199,12 @@ export default function (pi: ExtensionAPI) {
 				{
 					overlay: true,
 					overlayOptions: {
-						width: "95%",
-						maxHeight: "90%",
-						anchor: "center",
+						width: "100%",
+						maxHeight: "100%",
+						anchor: "top-left",
+						row: 0,
+						col: 0,
+						margin: 0,
 					},
 				},
 			);
@@ -217,6 +238,7 @@ export default function (pi: ExtensionAPI) {
 						))
 				) {
 					coordinatorActive = true;
+					updateStatusBar(ctx);
 				}
 				const result = await tool.execute(toolCallId, params, signal, onUpdate, ctx);
 				updateStatusBar(ctx);
@@ -228,8 +250,12 @@ export default function (pi: ExtensionAPI) {
 
 	// Register `/swarm` command.
 	pi.registerCommand("swarm", {
-		description: "Run or manage a Pi Swarm (/swarm <task> | board | status | stop)",
+		description:
+			"Start a swarm (/swarm <task>), or manage an active swarm (board | status | stop)",
 		getArgumentCompletions: (prefix: string) => {
+			if (!isSwarmActive()) {
+				return null;
+			}
 			const trimmed = prefix.trim().toLowerCase();
 			const subcommands = [
 				{ value: "board", label: "board", description: "Open the live Swarm Board overlay (alt+s)" },
@@ -244,15 +270,8 @@ export default function (pi: ExtensionAPI) {
 			const trimmed = args.trim();
 			const lower = trimmed.toLowerCase();
 
-			if (lower === "board" || (trimmed === "" && isSwarmActive())) {
+			if (lower === "board" || trimmed === "") {
 				await openBoardOverlay(ctx);
-				return;
-			}
-
-			if (trimmed === "") {
-				const usage = "Usage: /swarm <task> | /swarm board (alt+s) | /swarm status | /swarm stop";
-				if (ctx.hasUI) ctx.ui.notify(usage, "info");
-				else console.log(usage);
 				return;
 			}
 
@@ -295,18 +314,35 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	// Restore persisted swarm board on session start if present.
+	// Restore persisted swarm board/workers on session start if present.
 	pi.on("session_start", (_event: SessionStartEvent, ctx: ExtensionContext) => {
 		lastCtx = ctx;
+		coordinatorBusy = false;
 		const sessionId = sanitizeSessionId(ctx.sessionManager.getSessionId?.());
 		if (manager && managerSessionId !== sessionId) {
 			void disposeManager(ctx);
 		}
-		const boardFile = path.join(getSwarmStorageDir(ctx.cwd, sessionId), "board.jsonl");
-		if (fs.existsSync(boardFile)) {
+		const storageDir = getSwarmStorageDir(ctx.cwd, sessionId);
+		const boardFile = path.join(storageDir, "board.jsonl");
+		const workersFile = path.join(storageDir, "workers.json");
+		if (fs.existsSync(boardFile) || fs.existsSync(workersFile)) {
+			coordinatorActive = true;
 			ensureManager(ctx);
 		}
 		updateStatusBar(ctx);
+	});
+
+	// Track live coordinator working/waiting state across agent turns.
+	pi.on("agent_start", (_event, ctx: ExtensionContext) => {
+		lastCtx = ctx;
+		coordinatorBusy = true;
+		manager?.setCoordinatorState("working");
+	});
+
+	pi.on("agent_end", (_event, ctx: ExtensionContext) => {
+		lastCtx = ctx;
+		coordinatorBusy = false;
+		manager?.setCoordinatorState("waiting");
 	});
 
 	// Inject coordinator instructions when coordinator mode is active.
@@ -327,6 +363,7 @@ export default function (pi: ExtensionAPI) {
 
 	// Clean up all workers and status bar on session shutdown.
 	pi.on("session_shutdown", async (_event, ctx: ExtensionContext) => {
+		coordinatorBusy = false;
 		await disposeManager(ctx);
 	});
 }
