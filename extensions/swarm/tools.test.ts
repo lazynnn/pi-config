@@ -638,7 +638,11 @@ describe("swarm extension wiring (index.ts)", () => {
 			// Start swarm via `/swarm <task>`
 			await swarmCmd.handler("Build the feature", mockCtx);
 			assert.equal(sentMessages.length, 1);
-			assert.equal(sentMessages[0].content, "Build the feature");
+			assert.match(
+				sentMessages[0].content,
+				/^Coordinate this request as a Pi Swarm/,
+			);
+			assert.match(sentMessages[0].content, /\n\nBuild the feature$/);
 
 			// Now alt+s opens the board and shows coordinator as "working"
 			await altS.handler(mockCtx);
@@ -865,6 +869,152 @@ describe("swarm extension wiring (index.ts)", () => {
 			}
 			assert.equal(statusHistory.at(-1), undefined);
 			await fs.access(workersFile);
+		} finally {
+			await fs.rm(tmpCwd, { recursive: true, force: true }).catch(() => {});
+		}
+	});
+
+	it("wraps /swarm <task> in coordinator directive, injects strict prompt, and records coordinator activity hooks", async () => {
+		const tmpCwd = await fs.mkdtemp(path.join(os.tmpdir(), "pi-swarm-coord-"));
+		try {
+			const commands = new Map<string, any>();
+			const handlers = new Map<string, Array<(...args: any[]) => any>>();
+			const sentMessages: Array<{ content: string; opts?: any }> = [];
+
+			const mockPi = {
+				registerTool: () => {},
+				registerCommand: (name: string, def: any) => commands.set(name, def),
+				registerShortcut: () => {},
+				on: (event: string, fn: (...args: any[]) => any) => {
+					const list = handlers.get(event) ?? [];
+					list.push(fn);
+					handlers.set(event, list);
+					return () => {};
+				},
+				sendUserMessage: (content: string, opts?: any) => {
+					sentMessages.push({ content, opts });
+				},
+			};
+
+			swarmExtension(mockPi as any);
+
+			let capturedInspectorRender = "";
+			const mockCtx = {
+				cwd: tmpCwd,
+				hasUI: true,
+				model: { provider: "anthropic", id: "claude-sonnet-4" },
+				modelRegistry: createMockRegistry(),
+				sessionManager: {
+					getSessionId: () => "sess-coord-act",
+					getSessionFile: () => undefined,
+				},
+				isIdle: () => true,
+				ui: {
+					notify: () => {},
+					setStatus: () => {},
+					custom: async (factory: any) => {
+						const fakeTheme = {
+							fg: (_c: string, t: string) => t,
+							bg: (_c: string, t: string) => t,
+							bold: (t: string) => t,
+						};
+						const comp = factory(
+							{ requestRender: () => {}, terminal: { rows: 40 } },
+							fakeTheme,
+							{},
+							() => {},
+						);
+						// Switch focus to Roster pane (Tab) so coordinator Inspector renders
+						comp.handleInput?.("\t");
+						capturedInspectorRender = comp.render(120).join("\n");
+						comp.dispose?.();
+					},
+				},
+			};
+
+			// 1. `/swarm <task>` frames the turn calmly as a Pi Swarm coordinator request
+			await commands.get("swarm").handler("Refactor parser module", mockCtx);
+			assert.equal(sentMessages.length, 1);
+			assert.match(
+				sentMessages[0].content,
+				/^Coordinate this request as a Pi Swarm/,
+			);
+			assert.match(sentMessages[0].content, /\n\nRefactor parser module$/);
+
+			// 2. before_agent_start loads skills/swarm/SKILL.md (frontmatter stripped) + dynamic plan.json path
+			let injectedPrompt = "";
+			for (const fn of handlers.get("before_agent_start") ?? []) {
+				const out = await fn({ systemPrompt: "BASE" }, mockCtx);
+				if (out?.systemPrompt) injectedPrompt = out.systemPrompt;
+			}
+			assert.doesNotMatch(injectedPrompt, /name:\s*swarm/);
+			assert.match(injectedPrompt, /## Do not do the work/);
+			assert.match(injectedPrompt, /## Keep it going/);
+			assert.match(injectedPrompt, /## Overview \(`plan\.json`\)/);
+			assert.match(
+				injectedPrompt,
+				new RegExp(
+					path
+						.join(tmpCwd, ".pi", "swarm", "sess-coord-act", "plan.json")
+						.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+				),
+			);
+
+			// 3. agent_start, tool_execution_start, message_end, agent_end record coordinator activity
+			for (const fn of handlers.get("agent_start") ?? []) {
+				await fn({}, mockCtx);
+			}
+			for (const fn of handlers.get("tool_execution_start") ?? []) {
+				await fn(
+					{
+						type: "tool_execution_start",
+						toolCallId: "tc-1",
+						toolName: "swarm",
+						args: { action: "status" },
+					},
+					mockCtx,
+				);
+			}
+			// Non-assistant message should be ignored
+			for (const fn of handlers.get("message_end") ?? []) {
+				await fn(
+					{
+						type: "message_end",
+						message: { role: "user", content: "ignored user text" },
+					},
+					mockCtx,
+				);
+				await fn(
+					{
+						type: "message_end",
+						message: {
+							role: "assistant",
+							content: [
+								{ type: "text", text: "Dispatched parser task to @dev-1." },
+							],
+						},
+					},
+					mockCtx,
+				);
+			}
+			for (const fn of handlers.get("agent_end") ?? []) {
+				await fn({}, mockCtx);
+			}
+
+			// Open board & verify coordinator Inspector displays recorded activity
+			await commands.get("swarm").handler("board", mockCtx);
+			assert.match(capturedInspectorRender, /Turn started/);
+			assert.match(capturedInspectorRender, /▶ swarm/);
+			assert.match(
+				capturedInspectorRender,
+				/Dispatched parser task to @dev-1\./,
+			);
+			assert.match(capturedInspectorRender, /Turn completed/);
+			assert.doesNotMatch(capturedInspectorRender, /ignored user text/);
+
+			for (const fn of handlers.get("session_shutdown") ?? []) {
+				await fn({}, mockCtx);
+			}
 		} finally {
 			await fs.rm(tmpCwd, { recursive: true, force: true }).catch(() => {});
 		}

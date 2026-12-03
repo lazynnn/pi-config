@@ -506,6 +506,85 @@ function highlightBody(
 		);
 }
 
+function extractMessageMentionSet(msg: BoardMessage): Set<string> {
+	const out = new Set<string>();
+	for (const m of safeArray<unknown>(msg?.mentions)) {
+		if (typeof m === "string" && m.trim()) {
+			out.add(m.trim().toLowerCase());
+		}
+	}
+	const text = safeStr(msg?.text);
+	const re = /(?:^|[\s([{"'])@([a-zA-Z0-9_-]+)/g;
+	let match: RegExpExecArray | null;
+	while ((match = re.exec(text)) !== null) {
+		if (match[1]) out.add(match[1].toLowerCase());
+	}
+	return out;
+}
+
+function hasAnyMention(msg: BoardMessage, mentions: ReadonlySet<string>): boolean {
+	if (mentions.size > 0) return true;
+	if (safeArray<unknown>(msg?.channelMentions).length > 0) return true;
+	return /(?:^|[\s([{"'])@#?[a-zA-Z0-9_-]+/.test(safeStr(msg?.text));
+}
+
+function inferWorkerDoneMap(
+	snapshot: SwarmSnapshot,
+	workerMap: ReadonlyMap<string, WorkerInfo>,
+	trackedNames: ReadonlySet<string>,
+): Map<string, boolean> {
+	const result = new Map<string, boolean>();
+	const messages = safeArray<BoardMessage>(snapshot?.messages)
+		.filter((m): m is BoardMessage => Boolean(m && typeof m === "object"))
+		.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+
+	const parsedMessages = messages.map((msg) => {
+		const mentions = extractMessageMentionSet(msg);
+		const text = safeStr(msg.text);
+		return {
+			sender: safeStr(msg.agent).toLowerCase(),
+			hasDone: /\[done\]/i.test(text),
+			mentions,
+			hasAnyAt: hasAnyMention(msg, mentions),
+		};
+	});
+
+	for (const rawName of trackedNames) {
+		const nameLower = rawName.toLowerCase();
+		if (!nameLower) continue;
+		const worker = workerMap.get(rawName) ?? workerMap.get(nameLower);
+		const explicitGroup =
+			typeof worker?.group === "string" && worker.group.trim()
+				? worker.group.trim().toLowerCase()
+				: undefined;
+		const inferredGroupMatch = nameLower.match(/^(.+)-\d+$/);
+		const groupLower = explicitGroup ?? inferredGroupMatch?.[1];
+
+		let done = false;
+		for (const pm of parsedMessages) {
+			if (
+				pm.sender !== nameLower &&
+				(pm.mentions.has(nameLower) ||
+					pm.mentions.has("all") ||
+					(groupLower !== undefined && pm.mentions.has(groupLower)))
+			) {
+				done = false;
+			} else if (pm.sender === nameLower && pm.hasDone) {
+				done = true;
+			} else if (pm.sender === "coordinator" && pm.hasDone && !pm.hasAnyAt) {
+				done = true;
+			}
+		}
+
+		if (worker?.state === "working") {
+			done = false;
+		}
+		result.set(nameLower, done);
+	}
+
+	return result;
+}
+
 function summarizeModels(workers: readonly WorkerInfo[]): string {
 	const models = new Set<string>();
 	for (const w of safeArray<WorkerInfo>(workers)) {
@@ -733,12 +812,26 @@ export function createSwarmBoardComponent(
 		const lines: string[] = [];
 
 		if (snapshot?.plan && typeof snapshot.plan === "object") {
-			const tasks = safeArray<{
-				id?: unknown;
-				title?: unknown;
-				owner?: unknown;
-				status?: unknown;
-			}>(snapshot.plan.tasks).filter((t) => Boolean(t && typeof t === "object"));
+			const rawTasks = (snapshot.plan as { tasks?: unknown }).tasks;
+			const legacyTaskArray = Array.isArray(rawTasks)
+				? rawTasks.filter(
+						(
+							t,
+						): t is {
+							id?: unknown;
+							title?: unknown;
+							owner?: unknown;
+							status?: unknown;
+						} => Boolean(t && typeof t === "object"),
+					)
+				: [];
+			const canonicalTaskNames =
+				rawTasks && typeof rawTasks === "object" && !Array.isArray(rawTasks)
+					? Object.keys(rawTasks as Record<string, unknown>).filter(
+							(k) => k.trim().length > 0,
+						)
+					: [];
+
 			const threads = safeArray<{
 				title?: unknown;
 				status?: unknown;
@@ -746,17 +839,78 @@ export function createSwarmBoardComponent(
 				tasks?: unknown;
 			}>(snapshot.plan.threads).filter((t) => Boolean(t && typeof t === "object"));
 
-			// Support both top-level plan.tasks and nested plan.threads[*].tasks
-			const allNestedTasks = threads.flatMap((th) =>
+			// Collect all tracked worker names for live [done] inference
+			const trackedNames = new Set<string>();
+			for (const w of workers) {
+				const n = safeNonEmptyStr(w.name, "");
+				if (n) trackedNames.add(n);
+			}
+			for (const k of canonicalTaskNames) trackedNames.add(k);
+			for (const t of legacyTaskArray) {
+				if (typeof t.owner === "string" && t.owner.trim()) trackedNames.add(t.owner);
+			}
+			for (const th of threads) {
+				for (const p of safeArray<unknown>(th.participants)) {
+					if (typeof p === "string" && p.trim()) trackedNames.add(p);
+				}
+				for (const t of safeArray<unknown>(th.tasks)) {
+					if (typeof t === "string" && t.trim()) trackedNames.add(t);
+					else if (t && typeof t === "object") {
+						const owner = (t as { owner?: unknown }).owner;
+						if (typeof owner === "string" && owner.trim()) trackedNames.add(owner);
+					}
+				}
+			}
+
+			const workerDoneMap = inferWorkerDoneMap(snapshot, workerMap, trackedNames);
+			const isWorkerDone = (name: string): boolean =>
+				workerDoneMap.get(name.toLowerCase()) === true;
+
+			const isTaskObjDone = (t: { status?: unknown; owner?: unknown }): boolean => {
+				if (typeof t.status === "string" && t.status.trim()) {
+					return t.status === "done";
+				}
+				if (typeof t.owner === "string" && t.owner.trim()) {
+					return isWorkerDone(t.owner);
+				}
+				return false;
+			};
+
+			// Compute header "X of Y tasks done" across canonical or legacy plan shapes
+			const allThreadStringTasks = Array.from(
+				new Set(
+					threads.flatMap((th) =>
+						safeArray<unknown>(th.tasks).filter(
+							(t): t is string => typeof t === "string" && t.trim().length > 0,
+						),
+					),
+				),
+			);
+			const allNestedObjTasks = threads.flatMap((th) =>
 				safeArray<{ status?: unknown; owner?: unknown }>(th.tasks).filter((t) =>
 					Boolean(t && typeof t === "object"),
 				),
 			);
-			const effectiveTasks = tasks.length > 0 ? tasks : allNestedTasks;
-			const doneCount = effectiveTasks.filter((t) => t.status === "done").length;
+
+			let totalTasksCount = 0;
+			let doneTasksCount = 0;
+			if (canonicalTaskNames.length > 0) {
+				totalTasksCount = canonicalTaskNames.length;
+				doneTasksCount = canonicalTaskNames.filter(isWorkerDone).length;
+			} else if (legacyTaskArray.length > 0) {
+				totalTasksCount = legacyTaskArray.length;
+				doneTasksCount = legacyTaskArray.filter(isTaskObjDone).length;
+			} else if (allThreadStringTasks.length > 0) {
+				totalTasksCount = allThreadStringTasks.length;
+				doneTasksCount = allThreadStringTasks.filter(isWorkerDone).length;
+			} else if (allNestedObjTasks.length > 0) {
+				totalTasksCount = allNestedObjTasks.length;
+				doneTasksCount = allNestedObjTasks.filter(isTaskObjDone).length;
+			}
+
 			const countText =
-				effectiveTasks.length > 0
-					? `${doneCount} of ${effectiveTasks.length} tasks done`
+				totalTasksCount > 0
+					? `${doneTasksCount} of ${totalTasksCount} tasks done`
 					: `${threads.length} threads`;
 
 			lines.push(
@@ -776,32 +930,49 @@ export function createSwarmBoardComponent(
 			const maxThreads = Math.max(0, maxLines - lines.length);
 
 			for (const thread of threads.slice(0, maxThreads)) {
-				const participants = safeArray<unknown>(thread.participants).filter(
+				const threadStringTasks = safeArray<unknown>(thread.tasks).filter(
+					(t): t is string => typeof t === "string" && t.trim().length > 0,
+				);
+				const nestedObjTasks = safeArray<{ status?: unknown; owner?: unknown }>(
+					thread.tasks,
+				).filter((t) => Boolean(t && typeof t === "object"));
+				const explicitParticipants = safeArray<unknown>(thread.participants).filter(
 					(p): p is string => typeof p === "string" && p.length > 0,
 				);
-				const nestedTasks = safeArray<{ status?: unknown }>(thread.tasks).filter(
-					(t) => Boolean(t && typeof t === "object"),
-				);
-				const matchedTasks =
-					nestedTasks.length > 0
-						? nestedTasks
-						: tasks.filter(
-								(t) =>
-									typeof t.owner === "string" &&
-									participants.includes(t.owner),
-							);
-				const tTotal = matchedTasks.length > 0 ? matchedTasks.length : 1;
-				const tDone =
-					matchedTasks.length > 0
-						? matchedTasks.filter((t) => t.status === "done").length
-						: thread.status === "resolved"
-							? 1
-							: 0;
+				const participants =
+					explicitParticipants.length > 0
+						? explicitParticipants
+						: threadStringTasks;
+
+				let tTotal = 1;
+				let tDone = 0;
+				if (threadStringTasks.length > 0) {
+					tTotal = threadStringTasks.length;
+					tDone = threadStringTasks.filter(isWorkerDone).length;
+				} else if (nestedObjTasks.length > 0) {
+					tTotal = nestedObjTasks.length;
+					tDone = nestedObjTasks.filter(isTaskObjDone).length;
+				} else {
+					const matchedLegacy = legacyTaskArray.filter(
+						(t) =>
+							typeof t.owner === "string" &&
+							participants.includes(t.owner),
+					);
+					if (matchedLegacy.length > 0) {
+						tTotal = matchedLegacy.length;
+						tDone = matchedLegacy.filter(isTaskObjDone).length;
+					} else {
+						tTotal = 1;
+						tDone = thread.status === "resolved" ? 1 : 0;
+					}
+				}
+
 				const isDone =
 					thread.status === "resolved" || (tTotal > 0 && tDone === tTotal);
 				const activeWorker = participants
 					.map((p) => workerMap.get(p))
 					.find((w) => w && w.state === "working");
+				const pendingName = participants.find((p) => !isWorkerDone(p));
 
 				const dot = isDone
 					? colorizeRgb(GREEN_DONE, "●")
@@ -811,10 +982,13 @@ export function createSwarmBoardComponent(
 
 				const threadTitle = safeNonEmptyStr(thread.title, "Untitled");
 				const tTitle = fitWidth(threadTitle, titleCol);
-				const barLen = Math.max(1, Math.min(6, Math.round((tDone / tTotal) * 6)));
+				const barLen =
+					tDone === 0
+						? 1
+						: Math.max(1, Math.min(6, Math.round((tDone / tTotal) * 6)));
 				const bar = isDone
 					? colorizeRgb(GREEN_DONE, "█".repeat(barLen))
-					: colorizeRgb(BLUE_ACCENT, "█".repeat(Math.max(1, barLen)));
+					: colorizeRgb(BLUE_ACCENT, "█".repeat(barLen));
 				const barPadded = fitWidth(bar, 6);
 				const frac = theme.fg("muted", `${tDone}/${tTotal}`.padStart(4, " "));
 
@@ -824,6 +998,10 @@ export function createSwarmBoardComponent(
 					if (activeWorker) {
 						const awName = safeNonEmptyStr(activeWorker.name, "worker");
 						statusStr = `${colorizeWorker(awName, awName)} ${theme.fg("muted", "working")}`;
+					} else if (pendingName) {
+						const pw = workerMap.get(pendingName);
+						const pwState = pw ? safeNonEmptyStr(pw.state, statusLabel) : statusLabel;
+						statusStr = `${colorizeWorker(pendingName, pendingName)} ${theme.fg("muted", pwState)}`;
 					} else if (participants.length > 0) {
 						statusStr = `${colorizeWorker(participants[0], participants[0])} ${theme.fg("muted", statusLabel)}`;
 					} else {

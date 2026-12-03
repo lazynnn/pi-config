@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
 	BeforeAgentStartEvent,
 	ExtensionAPI,
@@ -14,6 +15,30 @@ import { createSwarmBoardComponent, formatSwarmStatus } from "./board-ui.ts";
 import { SwarmManager } from "./manager.ts";
 import { createSwarmTools } from "./tools.ts";
 
+const SKILL_PATH = fileURLToPath(
+	new URL("../../skills/swarm/SKILL.md", import.meta.url),
+);
+
+const FALLBACK_COORDINATOR_GUIDE = [
+	"You coordinate a swarm of Pi workers over the shared message board using `swarm`, `post_message`, `read_board`, and `swarm_wait`.",
+	"Delegate technical work to workers, reuse `waiting` workers via `@name` before spawning new ones, wait with `swarm_wait{since}`, and leave finished workers `waiting`.",
+].join("\n");
+
+let cachedSkillBody: string | undefined;
+
+function loadCoordinatorGuide(): string {
+	if (cachedSkillBody !== undefined) {
+		return cachedSkillBody;
+	}
+	try {
+		const raw = fs.readFileSync(SKILL_PATH, "utf8");
+		cachedSkillBody = raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/, "").trim();
+		return cachedSkillBody || FALLBACK_COORDINATOR_GUIDE;
+	} catch {
+		return FALLBACK_COORDINATOR_GUIDE;
+	}
+}
+
 function sanitizeSessionId(raw: string | undefined): string {
 	const cleaned = (raw ?? "").trim().replace(/[^a-zA-Z0-9_-]/g, "_");
 	return cleaned || "default";
@@ -23,36 +48,52 @@ function getSwarmStorageDir(cwd: string, sessionId: string): string {
 	return path.join(cwd, ".pi", "swarm", sessionId);
 }
 
-function buildCoordinatorPrompt(planPath: string): string {
+function buildCoordinatorPrompt(storageDir: string): string {
+	const planPath = path.join(storageDir, "plan.json");
+	const guide = loadCoordinatorGuide();
 	return [
 		"<swarm_coordinator>",
-		"You are acting as the coordinator of a Pi Swarm.",
+		guide,
 		"",
-		"Core coordinator rule — do not do the work yourself:",
-		"- Delegate all technical work (coding, investigations, builds, tests, fixes) to workers and keep your own turns short. Only run quick read-only lookups inline when needed to frame or dispatch work.",
-		"",
-		"Available swarm tools:",
-		"- `swarm`: Manage the swarm (`title`, `add`, `status`, `models`, `model`, `kill`, `channel`).",
-		"  - Set a concise title with `swarm({ action: \"title\", title: \"...\" })`.",
-		"  - Spawn focused workers with `swarm({ action: \"add\", name, brief, workspace?, model?, fork?, n?, tasks?, channels? })`.",
-		"  - Model choice: leave `model` unset on `add` so workers run on your own model unless the user explicitly asks for another model or quota/capacity runs out. Prefer `swarm({ action: \"model\", ... })` hot-swap over `kill` + `add`.",
-		"  - Use `workspace: \"share\"` (git worktree) or `\"branch\"` (local git clone) when multiple workers edit code concurrently; use `\"inherit\"` (default) for readers/verifiers or non-overlapping files.",
-		"  - Worker-spawned helpers: workers may `add` their own helpers and may `kill`/`model` only the helpers they added; killing a parent worker does not kill its helpers.",
-		"  - Do NOT `kill` workers just because they finished their task — `waiting` workers sleep at zero token cost and stay ready for follow-ups. Only `kill` (retire) a worker via `swarm({ action: \"kill\", name })` when replacing a stuck/looping worker or when permanently retiring a worker after landing its worktree/branch changes.",
-		"- `post_message`: Post to the shared board. Always `@name`, `@group`, `@all`, or `@#channel` to wake recipients.",
-		"- `read_board`: Read board messages (`since`, `limit`, `seqs`, `channel`) or check roster (`status: true`).",
-		"- `swarm_wait`: Wait for replies (`since: <last-read-seq>`, `mentions_only: true` by default) instead of polling in a loop.",
-		"",
-		"Coordination & board guidelines:",
-		"- Give each worker a self-contained brief stating what files/scope it owns, what it must not touch, and what done looks like.",
-		"- Workers post `@coordinator [done] <summary>` when finished.",
-		"- When you create a swarm, end your reply to the user with the `open_board` hint on its own line (`Run /swarm board (default shortcut alt+s) to open the live board.`). Users can press `z` in `/swarm board` to zoom details.",
-		"- When wrapping up the swarm, post a bare `[done] <summary>` (no `@mention`) to the board before replying to the user.",
-		`- Maintain the live Overview section by writing \`${planPath}\` with the canonical schema:`,
-		'  `{ "goal": { "title": "Short 4-8 word goal title", "line": "One concise sentence (<= 12 words)." }, "tasks": { "worker-a": "Short task description", "worker-b": "Short task description" }, "threads": [{ "id": "t-core", "title": "Outcome-based group title", "goal": "What this group delivers.", "tasks": ["worker-a", "worker-b"] }] }`',
-		"- Rewrite `plan.json` when adding workers, moving work, or changing the goal; never put status or blockers in `plan.json`.",
+		`Session \`plan.json\` path: \`${planPath}\``,
 		"</swarm_coordinator>",
 	].join("\n");
+}
+
+function wrapSwarmTaskMessage(task: string): string {
+	return `Coordinate this request as a Pi Swarm following your swarm coordinator instructions.\n\n${task}`;
+}
+
+function summarizeToolArgs(args: unknown): string {
+	if (!args || typeof args !== "object") return "";
+	try {
+		const json = JSON.stringify(args);
+		return json.length > 120 ? `${json.slice(0, 117)}...` : json;
+	} catch {
+		return "";
+	}
+}
+
+function extractAssistantText(message: unknown): string {
+	if (!message || typeof message !== "object") return "";
+	const msg = message as { role?: unknown; content?: unknown };
+	if (msg.role !== "assistant") return "";
+	if (typeof msg.content === "string") return msg.content.trim();
+	if (Array.isArray(msg.content)) {
+		const parts: string[] = [];
+		for (const block of msg.content) {
+			if (
+				block &&
+				typeof block === "object" &&
+				(block as { type?: unknown }).type === "text" &&
+				typeof (block as { text?: unknown }).text === "string"
+			) {
+				parts.push((block as { text: string }).text);
+			}
+		}
+		return parts.join(" ").replace(/\s+/g, " ").trim();
+	}
+	return "";
 }
 
 function formatNotifyStatus(manager: SwarmManager): string {
@@ -297,7 +338,7 @@ export default function (pi: ExtensionAPI) {
 			ensureManager(ctx);
 			updateStatusBar(ctx);
 
-			const taskMessage = trimmed;
+			const taskMessage = wrapSwarmTaskMessage(trimmed);
 			if (ctx.isIdle()) {
 				pi.sendUserMessage(taskMessage);
 			} else {
@@ -332,17 +373,36 @@ export default function (pi: ExtensionAPI) {
 		updateStatusBar(ctx);
 	});
 
-	// Track live coordinator working/waiting state across agent turns.
+	// Track live coordinator working/waiting state and activity across agent turns.
 	pi.on("agent_start", (_event, ctx: ExtensionContext) => {
 		lastCtx = ctx;
 		coordinatorBusy = true;
 		manager?.setCoordinatorState("working");
+		manager?.recordCoordinatorActivity?.("info", "Turn started");
 	});
 
 	pi.on("agent_end", (_event, ctx: ExtensionContext) => {
 		lastCtx = ctx;
 		coordinatorBusy = false;
 		manager?.setCoordinatorState("waiting");
+		manager?.recordCoordinatorActivity?.("info", "Turn completed (waiting)");
+	});
+
+	pi.on("tool_execution_start", (event, ctx: ExtensionContext) => {
+		lastCtx = ctx;
+		if (!manager) return;
+		const summary = summarizeToolArgs(event.args);
+		const label = summary ? `▶ ${event.toolName} ${summary}` : `▶ ${event.toolName}`;
+		manager.recordCoordinatorActivity?.("tool", label);
+	});
+
+	pi.on("message_end", (event, ctx: ExtensionContext) => {
+		lastCtx = ctx;
+		if (!manager) return;
+		const text = extractAssistantText(event.message);
+		if (!text) return;
+		const clipped = text.length > 200 ? `${text.slice(0, 197)}...` : text;
+		manager.recordCoordinatorActivity?.("message", clipped);
 	});
 
 	// Inject coordinator instructions when coordinator mode is active.
@@ -352,12 +412,10 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		const mgr = ensureManager(ctx);
-		const planPath = path.join(
-			mgr.swarmDir ?? getSwarmStorageDir(ctx.cwd, mgr.swarmId),
-			"plan.json",
-		);
+		const storageDir =
+			mgr.swarmDir ?? getSwarmStorageDir(ctx.cwd, mgr.swarmId);
 		return {
-			systemPrompt: `${event.systemPrompt}\n\n${buildCoordinatorPrompt(planPath)}`,
+			systemPrompt: `${event.systemPrompt}\n\n${buildCoordinatorPrompt(storageDir)}`,
 		};
 	});
 

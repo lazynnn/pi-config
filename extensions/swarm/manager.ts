@@ -327,6 +327,7 @@ export class SwarmManager {
 
 	private readonly workers = new Map<string, WorkerRecord>();
 	private readonly listeners = new Set<() => void>();
+	private readonly coordinatorLog: WorkerActivityEntry[] = [];
 	private coordinatorState: WorkerState = "waiting";
 	private unsubscribeBoard?: () => void;
 	private disposed = false;
@@ -351,6 +352,15 @@ export class SwarmManager {
 
 		this.unsubscribeBoard = this.board.subscribe((event) => {
 			if (event.type === "message") {
+				if (event.message.agent === "coordinator") {
+					const ch =
+						event.message.channel && event.message.channel !== "main"
+							? ` [#${event.message.channel}]`
+							: "";
+					const text = `#${event.message.seq}${ch}: ${event.message.text}`;
+					const clipped = text.length > 400 ? `${text.slice(0, 397)}...` : text;
+					this.appendCoordinatorLog("message", clipped);
+				}
 				this.maybeReviveStoppedWorkers(event.message);
 			}
 			this.emitChange();
@@ -361,6 +371,25 @@ export class SwarmManager {
 		if (this.coordinatorState === state) return;
 		this.coordinatorState = state;
 		this.emitChange();
+	}
+
+	public recordCoordinatorActivity(kind: WorkerActivityEntry["kind"], text: string): void {
+		const trimmed = text.trim();
+		if (!trimmed) return;
+		const clipped = trimmed.length > 400 ? `${trimmed.slice(0, 397)}...` : trimmed;
+		this.appendCoordinatorLog(kind, clipped);
+		this.emitChange();
+	}
+
+	private appendCoordinatorLog(kind: WorkerActivityEntry["kind"], text: string): void {
+		this.coordinatorLog.push({
+			time: nowTimeLabel(),
+			kind,
+			text,
+		});
+		if (this.coordinatorLog.length > this.maxLogEntries) {
+			this.coordinatorLog.splice(0, this.coordinatorLog.length - this.maxLogEntries);
+		}
 	}
 
 	public setTitle(title: string): void {
@@ -651,6 +680,9 @@ export class SwarmManager {
 	}
 
 	public getWorkerLog(name: string): WorkerActivityEntry[] {
+		if (name === "coordinator") {
+			return [...this.coordinatorLog];
+		}
 		const record = this.workers.get(name);
 		return record ? [...record.log] : [];
 	}

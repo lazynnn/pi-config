@@ -563,6 +563,51 @@ describe("SwarmManager", () => {
 		assert.equal(busyManager.getSnapshot().coordinatorState, "working");
 		await busyManager.disposeAll();
 	});
+
+	it("records coordinator activity in ring buffer and returns it via getWorkerLog('coordinator')", async () => {
+		const board = new SwarmBoard();
+		const manager = new SwarmManager({
+			board,
+			cwd: "/tmp/repo",
+			maxLogEntries: 3,
+			sessionFactory: async (args) => new MockWorkerSession(args),
+		});
+
+		assert.deepEqual(manager.getWorkerLog("coordinator"), []);
+
+		let changes = 0;
+		const unsub = manager.subscribe(() => {
+			changes++;
+		});
+
+		manager.recordCoordinatorActivity("info", "Turn started");
+		manager.recordCoordinatorActivity("tool", "▶ swarm status");
+		assert.equal(changes, 2);
+
+		// Posting on the board as coordinator is also logged automatically
+		board.post({ agent: "coordinator", text: "@dev-1 please check tests" });
+		assert.equal(changes, 3);
+
+		const log3 = manager.getWorkerLog("coordinator");
+		assert.equal(log3.length, 3);
+		assert.equal(log3[0].kind, "info");
+		assert.equal(log3[0].text, "Turn started");
+		assert.equal(log3[1].kind, "tool");
+		assert.equal(log3[1].text, "▶ swarm status");
+		assert.equal(log3[2].kind, "message");
+		assert.match(log3[2].text, /#1: @dev-1 please check tests/);
+
+		// Ring buffer caps at maxLogEntries (3)
+		manager.recordCoordinatorActivity("error", "Rate limited");
+		const capped = manager.getWorkerLog("coordinator");
+		assert.equal(capped.length, 3);
+		assert.equal(capped[0].text, "▶ swarm status");
+		assert.equal(capped[2].kind, "error");
+		assert.equal(capped[2].text, "Rate limited");
+
+		unsub();
+		await manager.disposeAll();
+	});
 });
 
 describe("prepareWorkspace", () => {
