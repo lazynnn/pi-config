@@ -96,6 +96,16 @@ function extractAssistantText(message: unknown): string {
 	return "";
 }
 
+function extractCodeCommentGuidelines(
+	systemPrompt: string | undefined,
+): string | undefined {
+	if (typeof systemPrompt !== "string") return undefined;
+	const match = systemPrompt.match(
+		/<code_comment_guidelines>[\s\S]*?<\/code_comment_guidelines>/,
+	);
+	return match ? match[0] : undefined;
+}
+
 function formatNotifyStatus(manager: SwarmManager): string {
 	const snap = manager.getSnapshot();
 	const compact = formatSwarmStatus(snap);
@@ -118,6 +128,7 @@ export default function (pi: ExtensionAPI) {
 	let activeCoordinatorWaits = 0;
 	let pendingWakeupTimer: ReturnType<typeof setTimeout> | undefined;
 	let pendingWakeupInfo: { seq: number; agent: string } | undefined;
+	let workerExtraSystemPrompt: string | undefined;
 
 	const NO_ACTIVE_SWARM_MSG =
 		"No active swarm in this session. Start one with /swarm <task>.";
@@ -205,6 +216,7 @@ export default function (pi: ExtensionAPI) {
 			swarmDir: storageDir,
 			modelRegistry: ctx.modelRegistry,
 			initialCoordinatorState: coordinatorBusy ? "working" : "waiting",
+			workerExtraSystemPrompt,
 			getCoordinatorModel: () => (lastCtx ?? ctx).model,
 			getCoordinatorSessionFile: () =>
 				(lastCtx ?? ctx).sessionManager.getSessionFile?.(),
@@ -486,10 +498,13 @@ export default function (pi: ExtensionAPI) {
 	// Inject coordinator instructions when coordinator mode is active.
 	pi.on("before_agent_start", (event: BeforeAgentStartEvent, ctx: ExtensionContext) => {
 		lastCtx = ctx;
+		workerExtraSystemPrompt = extractCodeCommentGuidelines(event.systemPrompt);
+		manager?.setWorkerExtraSystemPrompt?.(workerExtraSystemPrompt);
 		if (!coordinatorActive) {
 			return;
 		}
 		const mgr = ensureManager(ctx);
+		mgr.setWorkerExtraSystemPrompt?.(workerExtraSystemPrompt);
 		const storageDir =
 			mgr.swarmDir ?? getSwarmStorageDir(ctx.cwd, mgr.swarmId);
 		return {

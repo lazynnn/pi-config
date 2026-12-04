@@ -1159,4 +1159,82 @@ describe("swarm extension wiring (index.ts)", () => {
 			await fs.rm(tmpCwd, { recursive: true, force: true }).catch(() => {});
 		}
 	});
+
+	it("forwards <code_comment_guidelines> from before_agent_start to SwarmManager dynamically", async () => {
+		const tmpCwd = await fs.mkdtemp(
+			path.join(os.tmpdir(), "pi-swarm-guidelines-"),
+		);
+		const forwarded: Array<string | undefined> = [];
+		const originalSetExtra = (SwarmManager.prototype as any)
+			.setWorkerExtraSystemPrompt;
+		(SwarmManager.prototype as any).setWorkerExtraSystemPrompt = function (
+			text?: string,
+		) {
+			forwarded.push(text);
+			return originalSetExtra?.call(this, text);
+		};
+
+		try {
+			const commands = new Map<string, any>();
+			const handlers = new Map<string, Array<(...args: any[]) => any>>();
+
+			const mockPi = {
+				registerTool: () => {},
+				registerCommand: (name: string, def: any) => commands.set(name, def),
+				registerShortcut: () => {},
+				on: (event: string, fn: (...args: any[]) => any) => {
+					const list = handlers.get(event) ?? [];
+					list.push(fn);
+					handlers.set(event, list);
+					return () => {};
+				},
+				sendUserMessage: () => {},
+			};
+
+			swarmExtension(mockPi as any);
+
+			const mockCtx = {
+				cwd: tmpCwd,
+				hasUI: true,
+				model: { provider: "anthropic", id: "claude-sonnet-4" },
+				modelRegistry: createMockRegistry(),
+				sessionManager: {
+					getSessionId: () => "sess-guidelines",
+					getSessionFile: () => undefined,
+				},
+				isIdle: () => true,
+				ui: {
+					notify: () => {},
+					setStatus: () => {},
+				},
+			};
+
+			await commands.get("swarm").handler("Implement parser", mockCtx);
+
+			const guidelinesBlock =
+				"<code_comment_guidelines>\nExplain why, not what.\n</code_comment_guidelines>";
+
+			for (const fn of handlers.get("before_agent_start") ?? []) {
+				await fn(
+					{ systemPrompt: `BASE PROMPT\n\n${guidelinesBlock}` },
+					mockCtx,
+				);
+			}
+			assert.equal(forwarded.at(-1), guidelinesBlock);
+
+			// Simulate toggling /comment-guidelines off
+			for (const fn of handlers.get("before_agent_start") ?? []) {
+				await fn({ systemPrompt: "BASE PROMPT ONLY" }, mockCtx);
+			}
+			assert.equal(forwarded.at(-1), undefined);
+
+			for (const fn of handlers.get("session_shutdown") ?? []) {
+				await fn({}, mockCtx);
+			}
+		} finally {
+			(SwarmManager.prototype as any).setWorkerExtraSystemPrompt =
+				originalSetExtra;
+			await fs.rm(tmpCwd, { recursive: true, force: true }).catch(() => {});
+		}
+	});
 });

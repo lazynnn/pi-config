@@ -110,6 +110,8 @@ export interface SwarmManagerOptions {
 	maxLogEntries?: number;
 	/** Initial lifecycle state of the coordinator (default: "waiting"). */
 	initialCoordinatorState?: WorkerState;
+	/** Optional extra system prompt snippet appended to spawned/revived workers (e.g. active coordinator guidelines). */
+	workerExtraSystemPrompt?: string;
 }
 
 export type ChannelOperation = "create" | "list" | "subscribe" | "unsubscribe" | "archive";
@@ -208,6 +210,7 @@ function buildWorkerSystemPrompt(params: {
 	workspacePath: string;
 	branch?: string;
 	channels: string[];
+	extraSystemPrompt?: string;
 }): string {
 	const lines = [
 		`You are "${params.workerName}", a worker agent in a Pi Swarm.`,
@@ -223,6 +226,7 @@ function buildWorkerSystemPrompt(params: {
 		"- Do not post greetings or acknowledgements; go straight to your assigned work and post concrete results.",
 		`- When your assignment is complete, post \`@${params.owner} [done] <concise summary>\`.`,
 		"- After posting your result, simply end your turn; your background loop automatically parks you at zero cost until addressed again.",
+		...(params.extraSystemPrompt ? ["", params.extraSystemPrompt] : []),
 	];
 	return lines.filter((l): l is string => l !== undefined).join("\n");
 }
@@ -330,6 +334,7 @@ export class SwarmManager {
 	private readonly listeners = new Set<() => void>();
 	private readonly coordinatorLog: WorkerActivityEntry[] = [];
 	private coordinatorState: WorkerState = "waiting";
+	private workerExtraSystemPrompt?: string;
 	private unsubscribeBoard?: () => void;
 	private disposed = false;
 
@@ -348,6 +353,7 @@ export class SwarmManager {
 		this.workspacePreparer = options.workspacePreparer ?? prepareWorkspace;
 		this.maxLogEntries = options.maxLogEntries ?? DEFAULT_MAX_LOG_ENTRIES;
 		this.coordinatorState = options.initialCoordinatorState ?? "waiting";
+		this.workerExtraSystemPrompt = options.workerExtraSystemPrompt?.trim() || undefined;
 
 		this.loadPersistedWorkers();
 
@@ -372,6 +378,10 @@ export class SwarmManager {
 		if (this.coordinatorState === state) return;
 		this.coordinatorState = state;
 		this.emitChange();
+	}
+
+	public setWorkerExtraSystemPrompt(text?: string): void {
+		this.workerExtraSystemPrompt = text?.trim() || undefined;
 	}
 
 	public recordCoordinatorActivity(kind: WorkerActivityEntry["kind"], text: string): void {
@@ -561,6 +571,7 @@ export class SwarmManager {
 				workspacePath: prepared.cwd,
 				branch: prepared.branch,
 				channels: channelList,
+				extraSystemPrompt: this.workerExtraSystemPrompt,
 			});
 
 			const customTools = this.toolFactory ? this.toolFactory(spec.name, this) : [];
@@ -1045,6 +1056,7 @@ export class SwarmManager {
 				workspacePath: workerCwd,
 				branch: record.info.branch,
 				channels: [...record.info.channels],
+				extraSystemPrompt: this.workerExtraSystemPrompt,
 			});
 			const customTools = this.toolFactory ? this.toolFactory(record.info.name, this) : [];
 			const sessionDir = this.swarmDir ? path.join(this.swarmDir, "sessions", record.info.name) : undefined;

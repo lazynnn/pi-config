@@ -614,6 +614,33 @@ describe("SwarmManager", () => {
 		unsub();
 		await manager.disposeAll();
 	});
+
+	it("forwards workerExtraSystemPrompt and setWorkerExtraSystemPrompt into spawned workers", async () => {
+		const board = new SwarmBoard();
+		const promptsByWorker = new Map<string, string>();
+		const manager = new SwarmManager({
+			board,
+			cwd: "/tmp/repo",
+			workerExtraSystemPrompt: "<code_comment_guidelines>Initial rule</code_comment_guidelines>",
+			sessionFactory: async (args) => {
+				promptsByWorker.set(args.workerName, args.systemPromptAppend);
+				return new MockWorkerSession(args);
+			},
+		});
+
+		await manager.addWorker({ name: "w1", brief: "First" }, "coordinator");
+		assert.match(promptsByWorker.get("w1")!, /<code_comment_guidelines>Initial rule<\/code_comment_guidelines>/);
+
+		manager.setWorkerExtraSystemPrompt("<code_comment_guidelines>Updated rule</code_comment_guidelines>");
+		await manager.addWorker({ name: "w2", brief: "Second" }, "coordinator");
+		assert.match(promptsByWorker.get("w2")!, /<code_comment_guidelines>Updated rule<\/code_comment_guidelines>/);
+
+		manager.setWorkerExtraSystemPrompt(undefined);
+		await manager.addWorker({ name: "w3", brief: "Third" }, "coordinator");
+		assert.doesNotMatch(promptsByWorker.get("w3")!, /code_comment_guidelines/);
+
+		await manager.disposeAll();
+	});
 });
 
 describe("prepareWorkspace", () => {
