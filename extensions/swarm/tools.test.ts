@@ -1019,4 +1019,144 @@ describe("swarm extension wiring (index.ts)", () => {
 			await fs.rm(tmpCwd, { recursive: true, force: true }).catch(() => {});
 		}
 	});
+
+	it("coalesces reactive @coordinator wakeups in interactive mode and suppresses them inside swarm_wait", async () => {
+		const tmpCwd = await fs.mkdtemp(path.join(os.tmpdir(), "pi-swarm-wakeup-"));
+		try {
+			const registeredTools = new Map<string, ToolDefinition>();
+			const commands = new Map<string, any>();
+			const handlers = new Map<string, Array<(...args: any[]) => any>>();
+			const sentCustomMessages: Array<{ msg: any; opts: any }> = [];
+
+			const mockPi = {
+				registerTool: (tool: ToolDefinition) =>
+					registeredTools.set(tool.name, tool),
+				registerCommand: (name: string, def: any) => commands.set(name, def),
+				registerShortcut: () => {},
+				on: (event: string, fn: (...args: any[]) => any) => {
+					const list = handlers.get(event) ?? [];
+					list.push(fn);
+					handlers.set(event, list);
+					return () => {};
+				},
+				sendUserMessage: () => {},
+				sendMessage: (msg: any, opts: any) => {
+					sentCustomMessages.push({ msg, opts });
+				},
+			};
+
+			swarmExtension(mockPi as any);
+
+			let capturedOnPost: ((text: string, channel?: string) => void) | undefined;
+			const mockCtx: any = {
+				cwd: tmpCwd,
+				hasUI: true,
+				model: { provider: "anthropic", id: "claude-sonnet-4" },
+				modelRegistry: createMockRegistry(),
+				sessionManager: {
+					getSessionId: () => "sess-wakeup",
+					getSessionFile: () => undefined,
+				},
+				isIdle: () => true,
+				ui: {
+					notify: () => {},
+					setStatus: () => {},
+					custom: async (factory: any) => {
+						const fakeTheme = {
+							fg: (_c: string, t: string) => t,
+							bg: (_c: string, t: string) => t,
+							bold: (t: string) => t,
+						};
+						const comp = factory(
+							{ requestRender: () => {}, terminal: { rows: 30 } },
+							fakeTheme,
+							{},
+							() => {},
+						);
+						// Capture board posting via compose bar: press 'p', type, submit
+						// Simpler: open board once to verify manager is live, then capture via helper
+						comp.dispose?.();
+					},
+				},
+			};
+
+			// Activate swarm via `/swarm <task>`
+			await commands.get("swarm").handler("Coordinate tasks", mockCtx);
+
+			// Hook into onPost by opening the board overlay with a spy compose input
+			mockCtx.ui.custom = async (factory: any) => {
+				const fakeTheme = {
+					fg: (_c: string, t: string) => t,
+					bg: (_c: string, t: string) => t,
+					bold: (t: string) => t,
+				};
+				const comp = factory(
+					{ requestRender: () => {}, terminal: { rows: 30 } },
+					fakeTheme,
+					{},
+					() => {},
+				);
+				capturedOnPost = (text: string) => {
+					comp.handleInput?.("p");
+					for (const ch of text) {
+						comp.handleInput?.(ch);
+					}
+					comp.handleInput?.("\r");
+				};
+				// 1. Two rapid @coordinator posts while NOT inside swarm_wait -> coalesce into 1 wakeup
+				capturedOnPost("@coordinator [done] first slice");
+				capturedOnPost("@coordinator [done] second slice");
+				await waitForCondition(() => sentCustomMessages.length === 1, 1000);
+				// Wait extra debounce window to confirm no second duplicate wakeup fires
+				await new Promise((r) => setTimeout(r, 220));
+				assert.equal(sentCustomMessages.length, 1);
+				assert.equal(sentCustomMessages[0].msg.customType, "swarm.wakeup");
+				assert.equal(sentCustomMessages[0].msg.display, false);
+				assert.equal(sentCustomMessages[0].msg.details.seq, 2);
+				assert.equal(sentCustomMessages[0].msg.details.agent, "user");
+				assert.deepEqual(sentCustomMessages[0].opts, {
+					triggerTurn: true,
+					deliverAs: "followUp",
+				});
+
+				// 2. While inside swarm_wait, @coordinator post wakes swarm_wait and does NOT fire sendMessage
+				const swarmWaitTool = registeredTools.get("swarm_wait")!;
+				const waitPromise = swarmWaitTool.execute(
+					"call-wait",
+					{ since: 2, mentions_only: true } as never,
+					undefined,
+					undefined,
+					mockCtx,
+				);
+				capturedOnPost("@coordinator [done] third slice");
+				const waitRes = await waitPromise;
+				const parsedWait = JSON.parse(
+					(waitRes.content[0] as { text: string }).text,
+				);
+				assert.equal(parsedWait.ok, true);
+				assert.equal(parsedWait.messages.length, 1);
+				assert.equal(parsedWait.messages[0].seq, 3);
+
+				await new Promise((r) => setTimeout(r, 220));
+				assert.equal(sentCustomMessages.length, 1);
+
+				// 3. In non-interactive mode (hasUI: false), reactive wakeup does not fire
+				mockCtx.hasUI = false;
+				capturedOnPost("@coordinator [done] headless slice");
+				await new Promise((r) => setTimeout(r, 220));
+				assert.equal(sentCustomMessages.length, 1);
+
+				comp.dispose?.();
+			};
+
+			await commands.get("swarm").handler("board", mockCtx);
+			assert.ok(capturedOnPost);
+
+			for (const fn of handlers.get("session_shutdown") ?? []) {
+				await fn({}, mockCtx);
+			}
+		} finally {
+			await fs.rm(tmpCwd, { recursive: true, force: true }).catch(() => {});
+		}
+	});
 });

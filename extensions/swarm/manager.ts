@@ -217,11 +217,12 @@ function buildWorkerSystemPrompt(params: {
 		params.channels.length > 0 ? `Subscribed channels: ${params.channels.map((c) => `#${c}`).join(", ")}` : undefined,
 		"",
 		"Swarm board guidelines:",
-		"- Use `post_message` to communicate on the shared board. Always @mention the agent who needs to wake up.",
-		"- Use `read_board` to read earlier messages or check roster status.",
+		"- Use `post_message` to communicate on the shared board, and `read_board` to read earlier messages or check roster status.",
+		"- `@name` is a wakeup doorbell, never a CC: tag only the single next actor (e.g. `@coordinator [done] ...` or `@verifier ...`, never `@coordinator @verifier` together).",
+		"- When merely referring to another member in prose or a defect list, write their name without `@` (e.g. `storage-dev`, not `@storage-dev`) so you do not wake them prematurely.",
 		"- Do not post greetings or acknowledgements; go straight to your assigned work and post concrete results.",
 		`- When your assignment is complete, post \`@${params.owner} [done] <concise summary>\`.`,
-		"- When you have nothing left to do, finish your turn; you will be woken automatically when @mentioned.",
+		"- After posting your result, simply end your turn; your background loop automatically parks you at zero cost until addressed again.",
 	];
 	return lines.filter((l): l is string => l !== undefined).join("\n");
 }

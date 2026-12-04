@@ -227,16 +227,118 @@ function cloneMessage(msg: BoardMessage): BoardMessage {
 }
 
 /**
+ * Strip markdown fenced code blocks (``` / ~~~) and inline code spans (`...`)
+ * so mentions inside code snippets or example commands are ignored.
+ * Replaced with spaces to preserve word boundaries around surrounding text.
+ */
+function stripCodeForMentions(text: string): string {
+	let out = "";
+	let i = 0;
+	const len = text.length;
+
+	while (i < len) {
+		const ch = text[i];
+
+		// Check for fenced code block at start of line (optional up to 3 leading spaces)
+		if (i === 0 || text[i - 1] === "\n") {
+			let j = i;
+			while (j < len && j - i < 3 && text[j] === " ") j++;
+			const fenceChar = text[j];
+			if (fenceChar === "`" || fenceChar === "~") {
+				let k = j;
+				while (k < len && text[k] === fenceChar) k++;
+				const fenceLen = k - j;
+				if (fenceLen >= 3) {
+					// Advance past opening fence line
+					let lineEnd = text.indexOf("\n", k);
+					if (lineEnd === -1) {
+						out += " ";
+						break;
+					}
+					let pos = lineEnd + 1;
+					let closed = false;
+					while (pos < len) {
+						const nextNl = text.indexOf("\n", pos);
+						const end = nextNl === -1 ? len : nextNl;
+						let c = pos;
+						while (c < end && c - pos < 3 && text[c] === " ") c++;
+						let fEnd = c;
+						while (fEnd < end && text[fEnd] === fenceChar) fEnd++;
+						let trail = fEnd;
+						while (trail < end && (text[trail] === " " || text[trail] === "\r")) {
+							trail++;
+						}
+						if (fEnd - c >= fenceLen && trail === end) {
+							i = nextNl === -1 ? len : nextNl + 1;
+							out += "\n";
+							closed = true;
+							break;
+						}
+						if (nextNl === -1) break;
+						pos = nextNl + 1;
+					}
+					if (!closed) {
+						out += " ";
+						break;
+					}
+					continue;
+				}
+			}
+		}
+
+		// Check for inline code span (`...`, ``...``, etc.)
+		if (ch === "`") {
+			let tickEnd = i;
+			while (tickEnd < len && text[tickEnd] === "`") tickEnd++;
+			const tickLen = tickEnd - i;
+
+			// Find matching closing run of exact length `tickLen`
+			let search = tickEnd;
+			let closeStart = -1;
+			while (search < len) {
+				const idx = text.indexOf("`", search);
+				if (idx === -1) break;
+				let runEnd = idx;
+				while (runEnd < len && text[runEnd] === "`") runEnd++;
+				if (runEnd - idx === tickLen) {
+					closeStart = idx;
+					i = runEnd;
+					break;
+				}
+				search = runEnd;
+			}
+
+			if (closeStart !== -1) {
+				out += " ";
+				continue;
+			}
+
+			// Unclosed backtick run: emit literally so stray backticks don't swallow text
+			out += text.slice(i, tickEnd);
+			i = tickEnd;
+			continue;
+		}
+
+		out += ch;
+		i++;
+	}
+
+	return out;
+}
+
+/**
  * Extract `@name` mentions and `@#channel` channel mentions from message text.
+ * Ignores mentions inside fenced code blocks and inline code spans.
  * Results are deduplicated in order of first appearance.
  */
 export function parseMentions(text: string): ParsedMentions {
+	const cleaned = stripCodeForMentions(text);
 	const mentions: string[] = [];
 	const mentionSeen = new Set<string>();
 	const channelMentions: string[] = [];
 	const channelSeen = new Set<string>();
 
-	for (const match of text.matchAll(CHANNEL_MENTION_RE)) {
+	for (const match of cleaned.matchAll(CHANNEL_MENTION_RE)) {
 		const ch = match[1];
 		if (ch && !channelSeen.has(ch)) {
 			channelSeen.add(ch);
@@ -244,7 +346,7 @@ export function parseMentions(text: string): ParsedMentions {
 		}
 	}
 
-	for (const match of text.matchAll(MENTION_RE)) {
+	for (const match of cleaned.matchAll(MENTION_RE)) {
 		const name = match[1];
 		if (name && !mentionSeen.has(name)) {
 			mentionSeen.add(name);

@@ -156,6 +156,12 @@ describe("SwarmManager", () => {
 		assert.match(sessions.get("pkg-1")!.prompts[0], /Assigned task: auth/);
 		assert.match(sessions.get("pkg-2")!.prompts[0], /Assigned task: billing/);
 
+		// Verify worker system prompt includes calm @mention doorbell rules (no CC, no @ in prose, zero-cost park)
+		const workerPrompt = sessions.get("architect")!.args.systemPromptAppend;
+		assert.match(workerPrompt, /wakeup doorbell, never a CC/);
+		assert.match(workerPrompt, /write their name without `@`/);
+		assert.match(workerPrompt, /parks you at zero cost/);
+
 		await manager.disposeAll();
 	});
 

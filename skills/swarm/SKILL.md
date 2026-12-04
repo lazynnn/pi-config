@@ -37,7 +37,7 @@ Workers live in four states:
 Run the swarm in a tight loop:
 
 1. **Check `status` and reuse `waiting` workers**: Before spawning anyone new, run `swarm{action: "status"}` and hand follow-up work to an appropriate `waiting` worker via `post_message` mentioning `@<name>` (citing earlier posts by `#seq`). Require workers to finish with `@coordinator [done] <concise result>`.
-2. **Wait at zero cost**: Call `swarm_wait` with the highest `seq` you have actually read as `since` instead of polling `read_board`.
+2. **Wait at zero cost**: In interactive mode, ending your turn after dispatching workers or replying to the user already parks you — a `@coordinator` post wakes you automatically. Use `swarm_wait` (passing the highest `seq` you have read as `since`) in non-interactive runs or when explicitly parking mid-turn, rather than polling `read_board`.
 3. **Read and judge**: When woken, read new posts with `read_board`, resolve blockers, route peer handoffs, and decide whether changes need verification.
 4. **Adjust roster sparingly**: Only `add` a worker when work has nobody on it. Only `kill` a worker when replacing one that is stuck/looping or permanently retiring a finished worktree after landing its changes.
 5. **Wrap up**: When the goal is complete, post a bare `[done] <summary>` (no `@mention`) to the board, leave finished workers `waiting`, and present a concise summary to the user.
@@ -54,8 +54,9 @@ Run the swarm in a tight loop:
 ## Addressing & waiting
 
 - Mentions are wakeups, not CCs: `@name` wakes one worker, `@prefix` wakes a numbered group, `@all` wakes the whole swarm (reserve for shared rules or plan changes), and `@#channel` wakes subscribers of that channel.
+- When merely referring to another member in prose or a list, write their name without `@` (e.g. `storage-dev`, not `@storage-dev`) so you do not trigger unintended wakeups.
 - Keep peer handoffs direct: an author handing off to `@verifier` should mention only `@verifier`, not `@coordinator`.
-- Always pass the highest `seq` you have read as `since` in `swarm_wait` so messages posted while you were working wake you immediately.
+- In interactive mode, ending a turn parks you and `@coordinator` posts wake you automatically. When calling `swarm_wait` (for non-interactive runs or mid-turn parking), always pass the highest `seq` you have read as `since` so messages posted while you were working wake you immediately.
 
 ## Overview (`plan.json`)
 

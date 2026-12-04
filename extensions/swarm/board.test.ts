@@ -32,6 +32,48 @@ describe("parseMentions", () => {
 		assert.deepEqual(res.mentions, ["all", "worker"]);
 		assert.deepEqual(res.channelMentions, ["main"]);
 	});
+
+	it("ignores mentions inside inline code spans while parsing real mentions outside", () => {
+		const res = parseMentions(
+			"Post `@coordinator [done]` or ``use `@all` and `@#backend` `` when ready; @verifier please check @#qa.",
+		);
+		assert.deepEqual(res.mentions, ["verifier"]);
+		assert.deepEqual(res.channelMentions, ["qa"]);
+
+		// Unclosed stray backtick should not swallow real mentions
+		const unclosed = parseMentions("stray ` here @alice and @#ops");
+		assert.deepEqual(unclosed.mentions, ["alice"]);
+		assert.deepEqual(unclosed.channelMentions, ["ops"]);
+	});
+
+	it("ignores mentions inside fenced code blocks while parsing real mentions outside", () => {
+		const text = [
+			"@coordinator summary below:",
+			"```ts",
+			"// @worker-1 @all @#backend",
+			'const cmd = "@verifier [done]";',
+			"```",
+			"Also check:",
+			"~~~",
+			"@worker-2 @#ops",
+			"~~~",
+			"Real ping for @board-dev and @#design.",
+		].join("\n");
+
+		const res = parseMentions(text);
+		assert.deepEqual(res.mentions, ["coordinator", "board-dev"]);
+		assert.deepEqual(res.channelMentions, ["design"]);
+	});
+
+	it("allows posting `@#main` inside inline code without triggering @#main rejection", () => {
+		const board = new SwarmBoard();
+		const msg = board.post({
+			agent: "coordinator",
+			text: "Do not use `@#main`; use @all instead.",
+		});
+		assert.deepEqual(msg.mentions, ["all"]);
+		assert.deepEqual(msg.channelMentions, []);
+	});
 });
 
 describe("SwarmBoard messages, seq numbering, and title", () => {

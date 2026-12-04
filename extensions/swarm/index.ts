@@ -110,13 +110,57 @@ export default function (pi: ExtensionAPI) {
 	let manager: SwarmManager | undefined;
 	let managerSessionId: string | undefined;
 	let unsubscribeManager: (() => void) | undefined;
+	let unsubscribeBoardWakeup: (() => void) | undefined;
 	let lastCtx: ExtensionContext | undefined;
 	let coordinatorActive = false;
 	let coordinatorBusy = false;
 	let boardOverlayOpen = false;
+	let activeCoordinatorWaits = 0;
+	let pendingWakeupTimer: ReturnType<typeof setTimeout> | undefined;
+	let pendingWakeupInfo: { seq: number; agent: string } | undefined;
 
 	const NO_ACTIVE_SWARM_MSG =
 		"No active swarm in this session. Start one with /swarm <task>.";
+	const WAKEUP_DEBOUNCE_MS = 150;
+
+	function clearPendingWakeup(): void {
+		if (pendingWakeupTimer !== undefined) {
+			clearTimeout(pendingWakeupTimer);
+			pendingWakeupTimer = undefined;
+		}
+		pendingWakeupInfo = undefined;
+	}
+
+	function scheduleCoordinatorWakeup(seq: number, agent: string): void {
+		pendingWakeupInfo = { seq, agent };
+		if (pendingWakeupTimer !== undefined) {
+			clearTimeout(pendingWakeupTimer);
+		}
+		pendingWakeupTimer = setTimeout(() => {
+			pendingWakeupTimer = undefined;
+			const info = pendingWakeupInfo;
+			pendingWakeupInfo = undefined;
+			if (!info || !manager || !lastCtx?.hasUI || activeCoordinatorWaits > 0) {
+				return;
+			}
+			pi.sendMessage(
+				{
+					customType: "swarm.wakeup",
+					content: `[swarm] new board message #${info.seq} from ${info.agent}. Call read_board to inspect missed messages and decide next steps.`,
+					display: false,
+					details: { seq: info.seq, agent: info.agent },
+				},
+				{ triggerTurn: true, deliverAs: "followUp" },
+			);
+		}, WAKEUP_DEBOUNCE_MS);
+		if (
+			typeof pendingWakeupTimer === "object" &&
+			pendingWakeupTimer !== null &&
+			"unref" in pendingWakeupTimer
+		) {
+			(pendingWakeupTimer as { unref?: () => void }).unref?.();
+		}
+	}
 
 	function updateStatusBar(ctx?: ExtensionContext): void {
 		const activeCtx = ctx ?? lastCtx;
@@ -145,6 +189,9 @@ export default function (pi: ExtensionAPI) {
 		if (manager) {
 			unsubscribeManager?.();
 			unsubscribeManager = undefined;
+			unsubscribeBoardWakeup?.();
+			unsubscribeBoardWakeup = undefined;
+			clearPendingWakeup();
 			void manager.disposeAll().catch(() => {});
 			manager = undefined;
 		}
@@ -169,6 +216,17 @@ export default function (pi: ExtensionAPI) {
 		unsubscribeManager = mgr.subscribe(() => {
 			updateStatusBar();
 		});
+		unsubscribeBoardWakeup = mgr.board.subscribe((event) => {
+			if (event.type !== "message") return;
+			const msg = event.message;
+			if (msg.agent === "coordinator") return;
+			const targetsCoordinator =
+				msg.mentions.includes("coordinator") || msg.mentions.includes("all");
+			if (!targetsCoordinator) return;
+			if (!lastCtx?.hasUI) return;
+			if (activeCoordinatorWaits > 0) return;
+			scheduleCoordinatorWakeup(msg.seq, msg.agent);
+		});
 		updateStatusBar(ctx);
 		return mgr;
 	}
@@ -176,6 +234,9 @@ export default function (pi: ExtensionAPI) {
 	async function disposeManager(ctx?: ExtensionContext): Promise<void> {
 		unsubscribeManager?.();
 		unsubscribeManager = undefined;
+		unsubscribeBoardWakeup?.();
+		unsubscribeBoardWakeup = undefined;
+		clearPendingWakeup();
 		const current = manager;
 		manager = undefined;
 		managerSessionId = undefined;
@@ -280,6 +341,23 @@ export default function (pi: ExtensionAPI) {
 				) {
 					coordinatorActive = true;
 					updateStatusBar(ctx);
+				}
+				if (tool.name === "swarm_wait") {
+					activeCoordinatorWaits += 1;
+					clearPendingWakeup();
+					try {
+						const result = await tool.execute(
+							toolCallId,
+							params,
+							signal,
+							onUpdate,
+							ctx,
+						);
+						updateStatusBar(ctx);
+						return result;
+					} finally {
+						activeCoordinatorWaits = Math.max(0, activeCoordinatorWaits - 1);
+					}
 				}
 				const result = await tool.execute(toolCallId, params, signal, onUpdate, ctx);
 				updateStatusBar(ctx);
