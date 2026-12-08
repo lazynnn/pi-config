@@ -5,6 +5,13 @@ import * as path from "node:path";
 import { describe, it } from "node:test";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { SwarmBoard } from "./board.ts";
+import {
+	createSwarmBoardComponent,
+	formatDateTimeLocal,
+	formatSwarmStatus,
+	formatTimeHM,
+	formatTimeHMS,
+} from "./board-ui.ts";
 import swarmExtension from "./index.ts";
 import {
 	type ModelLike,
@@ -697,7 +704,7 @@ describe("swarm extension wiring (index.ts)", () => {
 
 			assert.equal(
 				swarmCmd.description,
-				"Start a swarm (/swarm <task>), or manage an active swarm (board | status | stop)",
+				"Start a swarm (/swarm <task>), or manage an active swarm (board | status | max-workers | stop)",
 			);
 
 			// Before swarm is active: getArgumentCompletions must return null
@@ -758,12 +765,12 @@ describe("swarm extension wiring (index.ts)", () => {
 				`Expected status bar update, got: ${JSON.stringify(statusHistory)}`,
 			);
 
-			// Autocomplete now returns board / status / stop
+			// Autocomplete now returns board / status / max-workers / stop
 			const allCompletions = swarmCmd.getArgumentCompletions("");
 			assert.ok(Array.isArray(allCompletions));
 			assert.deepEqual(
 				allCompletions.map((c: { value: string }) => c.value),
-				["board", "status", "stop"],
+				["board", "status", "max-workers", "stop"],
 			);
 			const bCompletions = swarmCmd.getArgumentCompletions("b");
 			assert.deepEqual(
@@ -858,7 +865,7 @@ describe("swarm extension wiring (index.ts)", () => {
 				statusHistory.some((s) => typeof s === "string" && s.includes("🐝 swarm")),
 			);
 			const completions = commands.get("swarm").getArgumentCompletions("");
-			assert.ok(Array.isArray(completions) && completions.length === 3);
+			assert.ok(Array.isArray(completions) && completions.length === 4);
 
 			await shortcuts.get("alt+s").handler(mockCtx);
 			assert.equal(customOpened, 1);
@@ -1235,6 +1242,243 @@ describe("swarm extension wiring (index.ts)", () => {
 			(SwarmManager.prototype as any).setWorkerExtraSystemPrompt =
 				originalSetExtra;
 			await fs.rm(tmpCwd, { recursive: true, force: true }).catch(() => {});
+		}
+	});
+
+	it("supports /swarm max-workers view, validation, persistence, and live updates", async () => {
+		const tmpCwd = await fs.mkdtemp(path.join(os.tmpdir(), "pi-swarm-maxw-"));
+		const prevEnv = process.env.PI_SWARM_MAX_CONCURRENT_WORKERS;
+		delete process.env.PI_SWARM_MAX_CONCURRENT_WORKERS;
+
+		try {
+			const commands = new Map<string, any>();
+			const handlers = new Map<string, Array<(...args: any[]) => any>>();
+			const notifications: Array<{ msg: string; level?: string }> = [];
+
+			const mockPi = {
+				registerTool: () => {},
+				registerCommand: (name: string, def: any) => commands.set(name, def),
+				registerShortcut: () => {},
+				on: (event: string, fn: (...args: any[]) => any) => {
+					const list = handlers.get(event) ?? [];
+					list.push(fn);
+					handlers.set(event, list);
+					return () => {};
+				},
+				sendUserMessage: () => {},
+			};
+
+			swarmExtension(mockPi as any);
+
+			const mockCtx = {
+				cwd: tmpCwd,
+				hasUI: true,
+				model: { provider: "anthropic", id: "claude-sonnet-4" },
+				modelRegistry: createMockRegistry(),
+				sessionManager: {
+					getSessionId: () => "sess-maxw",
+					getSessionFile: () => undefined,
+				},
+				isIdle: () => true,
+				ui: {
+					notify: (msg: string, level?: string) => {
+						notifications.push({ msg, level });
+					},
+					setStatus: () => {},
+				},
+			};
+
+			const swarmCmd = commands.get("swarm");
+
+			// Invalid argument reports error
+			await swarmCmd.handler("max-workers 0", mockCtx);
+			assert.equal(notifications.at(-1)?.level, "error");
+			assert.match(notifications.at(-1)!.msg, /Usage:/);
+
+			// Set before swarm starts -> persists to .pi/swarm.json
+			await swarmCmd.handler("max-workers 2", mockCtx);
+			assert.equal(notifications.at(-1)?.level, "info");
+			assert.match(notifications.at(-1)!.msg, /set to 2/);
+
+			const saved = JSON.parse(
+				await fs.readFile(path.join(tmpCwd, ".pi", "swarm.json"), "utf8"),
+			);
+			assert.equal(saved.maxConcurrentWorkers, 2);
+
+			// Start swarm and verify coordinator prompt reflects limit 2
+			await swarmCmd.handler("Run parallel checks", mockCtx);
+			let injectedPrompt = "";
+			for (const fn of handlers.get("before_agent_start") ?? []) {
+				const out = await fn({ systemPrompt: "BASE" }, mockCtx);
+				if (out?.systemPrompt) injectedPrompt = out.systemPrompt;
+			}
+			assert.match(injectedPrompt, /Max concurrent workers: 2/);
+
+			// Update live limit to 5 and query current value
+			await swarmCmd.handler("max-workers 5", mockCtx);
+			await swarmCmd.handler("max-workers", mockCtx);
+			assert.match(notifications.at(-1)!.msg, /Max concurrent workers: 5/);
+
+			for (const fn of handlers.get("session_shutdown") ?? []) {
+				await fn({}, mockCtx);
+			}
+		} finally {
+			if (prevEnv === undefined) {
+				delete process.env.PI_SWARM_MAX_CONCURRENT_WORKERS;
+			} else {
+				process.env.PI_SWARM_MAX_CONCURRENT_WORKERS = prevEnv;
+			}
+			await fs.rm(tmpCwd, { recursive: true, force: true }).catch(() => {});
+		}
+	});
+
+	it("formats UTC timestamps in local timezone and prefills @coordinator when composing from Roster", () => {
+		// 1. Timezone conversion helper checks
+		const utcSample = "2026-12-08T14:10:18.000Z";
+		const sampleDate = new Date(utcSample);
+		const pad = (n: number) => String(n).padStart(2, "0");
+		const expectedHMS = `${pad(sampleDate.getHours())}:${pad(sampleDate.getMinutes())}:${pad(sampleDate.getSeconds())}`;
+		const expectedHM = expectedHMS.slice(0, 5);
+		const expectedDateTime = `${sampleDate.getFullYear()}-${pad(sampleDate.getMonth() + 1)}-${pad(sampleDate.getDate())} ${expectedHMS}`;
+
+		assert.equal(formatTimeHMS(utcSample), expectedHMS);
+		assert.equal(formatTimeHM(utcSample), expectedHM);
+		assert.equal(formatDateTimeLocal(utcSample), expectedDateTime);
+		// Bare local HH:MM:SS log timestamps stay intact
+		assert.equal(formatTimeHMS("22:10:18"), "22:10:18");
+
+		// 2. Queued worker status formatting
+		assert.equal(
+			formatSwarmStatus({
+				title: "Q",
+				head: 3,
+				channels: [],
+				messages: [],
+				plan: null,
+				maxConcurrentWorkers: 2,
+				workers: [
+					{
+						name: "w1",
+						role: "dev",
+						state: "working",
+						model: "m",
+						workspaceMode: "inherit",
+						workspacePath: "/tmp",
+						channels: [],
+						owner: "coordinator",
+						lastSeq: 1,
+						lastActivity: utcSample,
+						createdAt: utcSample,
+					},
+					{
+						name: "w2",
+						role: "dev",
+						state: "queued",
+						model: "m",
+						workspaceMode: "inherit",
+						workspacePath: "/tmp",
+						channels: [],
+						owner: "coordinator",
+						lastSeq: 2,
+						lastActivity: utcSample,
+						createdAt: utcSample,
+					},
+				],
+			}),
+			"🐝 swarm · 1 working · 1 queued · #3",
+		);
+
+		// 3. Board compose prefill for coordinator vs worker vs posts pane, plus rendered local time
+		const posted: Array<{ text: string; channel?: string }> = [];
+		const fakeTheme = {
+			fg: (_c: string, t: string) => t,
+			bg: (_c: string, t: string) => t,
+			bold: (t: string) => t,
+		};
+		const snapshot = {
+			title: "Board Test",
+			head: 1,
+			channels: [],
+			messages: [
+				{
+					seq: 1,
+					agent: "dev-1",
+					channel: "main",
+					text: "@coordinator ready",
+					time: utcSample,
+					mentions: ["coordinator"],
+					channelMentions: [],
+				},
+			],
+			workers: [
+				{
+					name: "dev-1",
+					role: "dev",
+					state: "waiting" as const,
+					model: "anthropic/claude-sonnet-4",
+					workspaceMode: "inherit" as const,
+					workspacePath: "/tmp/repo",
+					channels: [],
+					owner: "coordinator",
+					lastSeq: 1,
+					lastActivity: utcSample,
+					createdAt: utcSample,
+				},
+			],
+			plan: null,
+			coordinatorState: "waiting" as const,
+			maxConcurrentWorkers: 2,
+		};
+
+		const comp = createSwarmBoardComponent({
+			tui: { requestRender: () => {}, terminal: { rows: 40 } } as any,
+			theme: fakeTheme as any,
+			done: () => {},
+			getSnapshot: () => snapshot,
+			getWorkerLog: () => [],
+			subscribe: () => () => {},
+			onPost: (text, channel) => posted.push({ text, channel }),
+		});
+
+		try {
+			// Posts pane shows local formatted time
+			const renderedPosts = comp.render(120).join("\n");
+			assert.ok(
+				renderedPosts.includes(expectedHMS),
+				`Expected local time ${expectedHMS} in rendered board`,
+			);
+			assert.ok(renderedPosts.includes("max 2"));
+
+			// Pressing 'p' on Posts pane has no prefill
+			comp.handleInput?.("p");
+			for (const ch of "plain note") comp.handleInput?.(ch);
+			comp.handleInput?.("\r");
+			assert.equal(posted.at(-1)?.text, "plain note");
+
+			// Switch to Roster pane (coordinator selected by default) -> 'p' prefills "@coordinator "
+			comp.handleInput?.("\t");
+			comp.handleInput?.("p");
+			for (const ch of "please check status") comp.handleInput?.(ch);
+			comp.handleInput?.("\r");
+			assert.equal(posted.at(-1)?.text, "@coordinator please check status");
+
+			// Move selection to dev-1 -> 'p' prefills "@dev-1 "
+			comp.handleInput?.("j");
+			comp.handleInput?.("p");
+			for (const ch of "run tests") comp.handleInput?.(ch);
+			comp.handleInput?.("\r");
+			assert.equal(posted.at(-1)?.text, "@dev-1 run tests");
+
+			// Zoom on dev-1 Inspector -> Activity shows local datetime, not raw UTC ISO
+			comp.handleInput?.("z");
+			const zoomed = comp.render(120).join("\n");
+			assert.ok(
+				zoomed.includes(expectedDateTime),
+				`Expected local datetime ${expectedDateTime} in zoomed inspector`,
+			);
+			assert.ok(!zoomed.includes(utcSample));
+		} finally {
+			comp.dispose();
 		}
 	});
 });

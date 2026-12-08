@@ -100,7 +100,13 @@ function safeNonEmptyStr(value: unknown, fallback: string): string {
 function getCoordinatorState(snapshot: SwarmSnapshot | null | undefined): WorkerState {
 	const s = (snapshot as { coordinatorState?: unknown } | null | undefined)
 		?.coordinatorState;
-	if (s === "working" || s === "waiting" || s === "stopped" || s === "killed") {
+	if (
+		s === "working" ||
+		s === "queued" ||
+		s === "waiting" ||
+		s === "stopped" ||
+		s === "killed"
+	) {
 		return s;
 	}
 	return "waiting";
@@ -272,7 +278,12 @@ export function renderRosterCardBee(
 			: CARD_WORKER_GRID_0;
 
 	const raw = renderPixelGrid(grid, palette);
-	const zPrefix = state === "waiting" ? theme.fg("dim", "z") : " ";
+	const zPrefix =
+		state === "waiting"
+			? theme.fg("dim", "z")
+			: state === "queued"
+				? theme.fg("warning", "·")
+				: " ";
 	return [
 		`${zPrefix}${raw[0] ?? "      "}`,
 		` ${raw[1] ?? "      "}`,
@@ -306,9 +317,10 @@ export function renderMiniBee(state: WorkerState | "idle", frame: number): strin
 
 const WORKER_STATE_ORDER: Record<WorkerState, number> = {
 	working: 0,
-	waiting: 1,
-	stopped: 2,
-	killed: 3,
+	queued: 1,
+	waiting: 2,
+	stopped: 3,
+	killed: 4,
 };
 
 /**
@@ -326,19 +338,22 @@ export function formatSwarmStatus(snapshot: SwarmSnapshot): string | undefined {
 	}
 
 	let working = 0;
+	let queued = 0;
 	let waiting = 0;
 	let stopped = 0;
 
 	for (const worker of workers) {
 		if (!worker || typeof worker !== "object") continue;
 		if (worker.state === "working") working++;
+		else if (worker.state === "queued") queued++;
 		else if (worker.state === "waiting") waiting++;
 		else if (worker.state === "stopped") stopped++;
 	}
 
 	const parts: string[] = ["🐝 swarm"];
-	if (working > 0) {
-		parts.push(`${working} working`);
+	if (working > 0 || queued > 0) {
+		if (working > 0) parts.push(`${working} working`);
+		if (queued > 0) parts.push(`${queued} queued`);
 		if (waiting > 0) parts.push(`${waiting} waiting`);
 		if (stopped > 0) parts.push(`${stopped} stopped`);
 	} else if (stopped > 0 && waiting === 0) {
@@ -361,25 +376,60 @@ function clipWidth(text: unknown, width: number): string {
 	return truncateToWidth(safeStr(text), width, "…", false);
 }
 
-function formatTimeHMS(raw: unknown): string {
-	if (typeof raw !== "string" || !raw) return "--:--:--";
-	const match = raw.match(/(\d{2}:\d{2}:\d{2})/);
-	if (match) return match[1];
-	const parsed = new Date(raw);
-	if (!Number.isNaN(parsed.getTime())) {
-		return parsed.toTimeString().slice(0, 8);
-	}
-	return raw.slice(0, 8);
+function pad2(n: number): string {
+	return String(n).padStart(2, "0");
 }
 
-function formatTimeHM(raw: unknown): string {
+function parseTimestamp(raw: string): Date | null {
+	const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(raw)
+		? raw.replace(" ", "T")
+		: raw;
+	const parsed = new Date(normalized);
+	return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function formatLocalHMS(d: Date): string {
+	return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+function formatLocalDateTime(d: Date): string {
+	return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${formatLocalHMS(d)}`;
+}
+
+export function formatTimeHMS(raw: unknown): string {
+	if (typeof raw !== "string" || !raw) return "--:--:--";
+	const trimmed = raw.trim();
+	// Bare clock strings like "22:10:18" are already formatted in local time.
+	if (/^\d{2}:\d{2}:\d{2}$/.test(trimmed)) {
+		return trimmed;
+	}
+	const parsed = parseTimestamp(trimmed);
+	if (parsed) {
+		return formatLocalHMS(parsed);
+	}
+	const match = trimmed.match(/(\d{2}:\d{2}:\d{2})/);
+	if (match) return match[1];
+	return trimmed.slice(0, 8);
+}
+
+export function formatTimeHM(raw: unknown): string {
 	return formatTimeHMS(raw).slice(0, 5);
+}
+
+export function formatDateTimeLocal(raw: unknown): string {
+	if (typeof raw !== "string" || !raw) return "";
+	const trimmed = raw.trim();
+	const parsed = parseTimestamp(trimmed);
+	if (parsed) {
+		return formatLocalDateTime(parsed);
+	}
+	return trimmed;
 }
 
 function formatRelativeTime(raw: unknown): string {
 	if (typeof raw !== "string" || !raw) return "";
-	const parsed = new Date(raw.includes("T") ? raw : raw.replace(" ", "T"));
-	if (Number.isNaN(parsed.getTime())) return "";
+	const parsed = parseTimestamp(raw.trim());
+	if (!parsed) return "";
 	const diffSec = Math.max(0, Math.floor((Date.now() - parsed.getTime()) / 1000));
 	if (diffSec < 60) return `${diffSec}s ago`;
 	const diffMin = Math.floor(diffSec / 60);
@@ -576,7 +626,7 @@ function inferWorkerDoneMap(
 			}
 		}
 
-		if (worker?.state === "working") {
+		if (worker?.state === "working" || worker?.state === "queued") {
 			done = false;
 		}
 		result.set(nameLower, done);
@@ -754,13 +804,19 @@ export function createSwarmBoardComponent(
 
 	function enterComposeMode(): void {
 		const snapshot = getSnapshot();
-		const selectedWorker = safeArray<WorkerInfo>(snapshot?.workers).find(
-			(w) => w?.name === selectedMember,
-		);
-		const prefill =
-			focusedPane === "roster" && selectedWorker && selectedWorker.state !== "killed"
-				? `@${selectedWorker.name} `
-				: "";
+		let prefill = "";
+		if (focusedPane === "roster") {
+			if (selectedMember === "coordinator") {
+				prefill = "@coordinator ";
+			} else {
+				const selectedWorker = safeArray<WorkerInfo>(snapshot?.workers).find(
+					(w) => w?.name === selectedMember,
+				);
+				if (selectedWorker && selectedWorker.state !== "killed") {
+					prefill = `@${selectedWorker.name} `;
+				}
+			}
+		}
 		composing = true;
 		composeInput.setValue(prefill);
 		composeInput.focused = true;
@@ -1018,10 +1074,13 @@ export function createSwarmBoardComponent(
 
 		// Clean compact fallback when plan.json is null
 		const working = workers.filter((w) => w.state === "working").length;
+		const queued = workers.filter((w) => w.state === "queued").length;
 		const summary =
 			workers.length === 0
 				? "no workers spawned yet"
-				: `${working} of ${workers.length} workers active`;
+				: queued > 0
+					? `${working} of ${workers.length} workers active (${queued} queued)`
+					: `${working} of ${workers.length} workers active`;
 		lines.push(
 			clipWidth(
 				`${theme.bold("Overview")} ${theme.fg("dim", "·")} ${theme.fg("muted", summary)}`,
@@ -1044,6 +1103,7 @@ export function createSwarmBoardComponent(
 		const workingCount =
 			activeWorkers.filter((w) => w.state === "working").length +
 			(coordState === "working" ? 1 : 0);
+		const queuedCount = activeWorkers.filter((w) => w.state === "queued").length;
 		const waitingCount =
 			activeWorkers.filter((w) => w.state === "waiting").length +
 			(coordState === "waiting" ? 1 : 0);
@@ -1058,8 +1118,14 @@ export function createSwarmBoardComponent(
 
 		const statsParts = [`${totalMembers} members`];
 		if (workingCount > 0) statsParts.push(`${workingCount} working`);
+		if (queuedCount > 0) statsParts.push(`${queuedCount} queued`);
 		if (waitingCount > 0) statsParts.push(`${waitingCount} waiting`);
-		const metaSuffix = modelSummary ? ` · ${modelSummary}` : "";
+		const maxMeta =
+			typeof snapshot.maxConcurrentWorkers === "number" &&
+			snapshot.maxConcurrentWorkers > 0
+				? ` · max ${snapshot.maxConcurrentWorkers}`
+				: "";
+		const metaSuffix = `${maxMeta}${modelSummary ? ` · ${modelSummary}` : ""}`;
 		const headerLine = clipWidth(
 			`${titleStyled} ${theme.fg("dim", "·")} ${theme.fg("muted", `${statsParts.join(", ")}${metaSuffix}`)}`,
 			width,
@@ -1132,6 +1198,8 @@ export function createSwarmBoardComponent(
 				let stateText: string;
 				if (member.state === "working") {
 					stateText = colorizeRgb(GREEN_DONE, "● working");
+				} else if (member.state === "queued") {
+					stateText = theme.fg("warning", "◌ queued");
 				} else if (member.state === "waiting") {
 					stateText = theme.fg("muted", "○ waiting");
 				} else if (member.state === "stopped") {
@@ -1471,8 +1539,11 @@ export function createSwarmBoardComponent(
 					`  ${theme.fg("muted", "Channels:")} ${theme.fg("accent", channels.length > 0 ? channels.join(", ") : "#main")}   ${theme.fg("muted", "Last seq:")} #${worker.lastSeq ?? 0}`,
 				);
 				if (typeof worker.lastActivity === "string" && worker.lastActivity) {
+					const formattedActivity = formatDateTimeLocal(worker.lastActivity);
+					const rel = formatRelativeTime(worker.lastActivity);
+					const relSuffix = rel ? ` (${rel})` : "";
 					contentLines.push(
-						`  ${theme.fg("muted", "Activity:")} ${worker.lastActivity}`,
+						`  ${theme.fg("muted", "Activity:")} ${formattedActivity}${relSuffix}`,
 					);
 				}
 				if (typeof worker.error === "string" && worker.error) {

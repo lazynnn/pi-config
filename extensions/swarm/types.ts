@@ -2,7 +2,7 @@
  * Shared types for the Pi Swarm extension.
  */
 
-export type WorkerState = "working" | "waiting" | "stopped" | "killed";
+export type WorkerState = "working" | "queued" | "waiting" | "stopped" | "killed";
 
 export type WorkspaceMode = "inherit" | "share" | "branch";
 
@@ -180,4 +180,6 @@ export interface SwarmSnapshot {
 	swarmDir?: string;
 	/** Current lifecycle state of the coordinator (defaults to "waiting"). */
 	coordinatorState?: WorkerState;
+	/** Maximum number of workers allowed to run turns concurrently. */
+	maxConcurrentWorkers?: number;
 }

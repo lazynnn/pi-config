@@ -1,17 +1,27 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import type {
-	BeforeAgentStartEvent,
-	ExtensionAPI,
-	ExtensionCommandContext,
-	ExtensionContext,
-	ExtensionToolContext,
-	SessionStartEvent,
-	ToolDefinition,
+import {
+	type BeforeAgentStartEvent,
+	type ExtensionAPI,
+	type ExtensionCommandContext,
+	type ExtensionContext,
+	type ExtensionToolContext,
+	getAgentDir,
+	type SessionStartEvent,
+	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { SwarmBoard } from "./board.ts";
 import { createSwarmBoardComponent, formatSwarmStatus } from "./board-ui.ts";
+import {
+	getGlobalSwarmConfigPath,
+	getProjectSwarmConfigPath,
+	loadSwarmConfig,
+	MAX_CONCURRENT_WORKERS_ENV,
+	parsePositiveInt,
+	saveSwarmConfig,
+	type SwarmConfigSource,
+} from "./config.ts";
 import { SwarmManager } from "./manager.ts";
 import { createSwarmTools } from "./tools.ts";
 
@@ -48,7 +58,10 @@ function getSwarmStorageDir(cwd: string, sessionId: string): string {
 	return path.join(cwd, ".pi", "swarm", sessionId);
 }
 
-function buildCoordinatorPrompt(storageDir: string): string {
+function buildCoordinatorPrompt(
+	storageDir: string,
+	maxConcurrentWorkers: number,
+): string {
 	const planPath = path.join(storageDir, "plan.json");
 	const guide = loadCoordinatorGuide();
 	return [
@@ -56,6 +69,7 @@ function buildCoordinatorPrompt(storageDir: string): string {
 		guide,
 		"",
 		`Session \`plan.json\` path: \`${planPath}\``,
+		`Max concurrent workers: ${maxConcurrentWorkers} (workers beyond this limit queue automatically until a turn slot opens)`,
 		"</swarm_coordinator>",
 	].join("\n");
 }
@@ -106,14 +120,45 @@ function extractCodeCommentGuidelines(
 	return match ? match[0] : undefined;
 }
 
+function resolveAgentDirSafe(): string | undefined {
+	try {
+		return typeof getAgentDir === "function" ? getAgentDir() : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function formatConfigSource(
+	source: SwarmConfigSource,
+	globalPath: string,
+	projectPath: string,
+): string {
+	switch (source) {
+		case "default":
+			return "default";
+		case "global":
+			return `global (${globalPath})`;
+		case "project":
+			return `project (${projectPath})`;
+		case "env":
+			return `env ${MAX_CONCURRENT_WORKERS_ENV}`;
+		case "runtime":
+			return "runtime override";
+	}
+}
+
 function formatNotifyStatus(manager: SwarmManager): string {
 	const snap = manager.getSnapshot();
 	const compact = formatSwarmStatus(snap);
 	const titlePart = snap.title ? ` (${snap.title})` : "";
+	const maxPart =
+		typeof snap.maxConcurrentWorkers === "number"
+			? ` · max ${snap.maxConcurrentWorkers}`
+			: "";
 	if (!compact) {
-		return `🐝 swarm${titlePart} · idle · #${snap.head}`;
+		return `🐝 swarm${titlePart} · idle · #${snap.head}${maxPart}`;
 	}
-	return `${compact}${titlePart}`;
+	return `${compact}${maxPart}${titlePart}`;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -129,10 +174,37 @@ export default function (pi: ExtensionAPI) {
 	let pendingWakeupTimer: ReturnType<typeof setTimeout> | undefined;
 	let pendingWakeupInfo: { seq: number; agent: string } | undefined;
 	let workerExtraSystemPrompt: string | undefined;
+	let runtimeMaxConcurrentWorkers: number | undefined;
 
 	const NO_ACTIVE_SWARM_MSG =
 		"No active swarm in this session. Start one with /swarm <task>.";
 	const WAKEUP_DEBOUNCE_MS = 150;
+
+	function resolveEffectiveMaxWorkers(cwd: string): {
+		maxConcurrentWorkers: number;
+		source: SwarmConfigSource;
+		globalPath: string;
+		projectPath: string;
+	} {
+		const loaded = loadSwarmConfig({
+			cwd,
+			agentDir: resolveAgentDirSafe(),
+		});
+		if (runtimeMaxConcurrentWorkers !== undefined) {
+			return {
+				maxConcurrentWorkers: runtimeMaxConcurrentWorkers,
+				source: "runtime",
+				globalPath: loaded.globalPath,
+				projectPath: loaded.projectPath,
+			};
+		}
+		return {
+			maxConcurrentWorkers: loaded.maxConcurrentWorkers,
+			source: loaded.sources.maxConcurrentWorkers,
+			globalPath: loaded.globalPath,
+			projectPath: loaded.projectPath,
+		};
+	}
 
 	function clearPendingWakeup(): void {
 		if (pendingWakeupTimer !== undefined) {
@@ -209,12 +281,14 @@ export default function (pi: ExtensionAPI) {
 
 		const storageDir = getSwarmStorageDir(ctx.cwd, sessionId);
 		const board = new SwarmBoard({ storageDir });
+		const { maxConcurrentWorkers } = resolveEffectiveMaxWorkers(ctx.cwd);
 		const mgr = new SwarmManager({
 			board,
 			cwd: ctx.cwd,
 			swarmId: sessionId,
 			swarmDir: storageDir,
 			modelRegistry: ctx.modelRegistry,
+			maxConcurrentWorkers,
 			initialCoordinatorState: coordinatorBusy ? "working" : "waiting",
 			workerExtraSystemPrompt,
 			getCoordinatorModel: () => (lastCtx ?? ctx).model,
@@ -382,7 +456,7 @@ export default function (pi: ExtensionAPI) {
 	// Register `/swarm` command.
 	pi.registerCommand("swarm", {
 		description:
-			"Start a swarm (/swarm <task>), or manage an active swarm (board | status | stop)",
+			"Start a swarm (/swarm <task>), or manage an active swarm (board | status | max-workers | stop)",
 		getArgumentCompletions: (prefix: string) => {
 			if (!isSwarmActive()) {
 				return null;
@@ -391,6 +465,7 @@ export default function (pi: ExtensionAPI) {
 			const subcommands = [
 				{ value: "board", label: "board", description: "Open the live Swarm Board overlay (alt+s)" },
 				{ value: "status", label: "status", description: "Show current swarm status" },
+				{ value: "max-workers", label: "max-workers", description: "View or set max concurrent worker turns" },
 				{ value: "stop", label: "stop", description: "Stop and dispose the active swarm" },
 			];
 			const filtered = subcommands.filter((item) => item.value.startsWith(trimmed));
@@ -410,6 +485,73 @@ export default function (pi: ExtensionAPI) {
 				const msg = manager
 					? formatNotifyStatus(manager)
 					: "No active swarm in this session.";
+				if (ctx.hasUI) ctx.ui.notify(msg, "info");
+				else console.log(msg);
+				return;
+			}
+
+			if (lower === "max-workers" || lower.startsWith("max-workers ")) {
+				const rest = trimmed.slice("max-workers".length).trim();
+				const tokens = rest ? rest.split(/\s+/) : [];
+				let isGlobal = false;
+				const positional: string[] = [];
+				for (const tok of tokens) {
+					if (tok === "--global" || tok === "-g") {
+						isGlobal = true;
+					} else {
+						positional.push(tok);
+					}
+				}
+
+				if (positional.length === 0) {
+					const eff = resolveEffectiveMaxWorkers(ctx.cwd);
+					const activeLimit = manager
+						? manager.getMaxConcurrentWorkers()
+						: eff.maxConcurrentWorkers;
+					const src = formatConfigSource(eff.source, eff.globalPath, eff.projectPath);
+					let extra = "";
+					if (manager) {
+						const st = manager.getStatus();
+						extra = ` · ${st.workingCount}/${activeLimit} working` +
+							(st.queuedCount > 0 ? `, ${st.queuedCount} queued` : "");
+					}
+					const msg = `Max concurrent workers: ${activeLimit} (${src})${extra}`;
+					if (ctx.hasUI) ctx.ui.notify(msg, "info");
+					else console.log(msg);
+					return;
+				}
+
+				const parsed = positional.length === 1 ? parsePositiveInt(positional[0]) : undefined;
+				if (parsed === undefined) {
+					const usage = "Usage: /swarm max-workers [<positive-integer>] [--global]";
+					if (ctx.hasUI) ctx.ui.notify(usage, "error");
+					else console.log(usage);
+					return;
+				}
+
+				const targetPath = isGlobal
+					? getGlobalSwarmConfigPath(resolveAgentDirSafe())
+					: getProjectSwarmConfigPath(ctx.cwd);
+				try {
+					saveSwarmConfig(targetPath, { maxConcurrentWorkers: parsed });
+				} catch (err) {
+					const errMsg = err instanceof Error ? err.message : String(err);
+					if (ctx.hasUI) ctx.ui.notify(`Failed to save config: ${errMsg}`, "error");
+					else console.log(`Failed to save config: ${errMsg}`);
+					return;
+				}
+
+				runtimeMaxConcurrentWorkers = parsed;
+				if (manager) {
+					manager.setMaxConcurrentWorkers(parsed);
+					updateStatusBar(ctx);
+				}
+
+				const envNote =
+					parsePositiveInt(process.env[MAX_CONCURRENT_WORKERS_ENV]) !== undefined
+						? ` (note: ${MAX_CONCURRENT_WORKERS_ENV} env var is set and takes precedence on restart)`
+						: "";
+				const msg = `Max concurrent workers set to ${parsed} (saved to ${targetPath})${envNote}.`;
 				if (ctx.hasUI) ctx.ui.notify(msg, "info");
 				else console.log(msg);
 				return;
@@ -508,7 +650,7 @@ export default function (pi: ExtensionAPI) {
 		const storageDir =
 			mgr.swarmDir ?? getSwarmStorageDir(ctx.cwd, mgr.swarmId);
 		return {
-			systemPrompt: `${event.systemPrompt}\n\n${buildCoordinatorPrompt(storageDir)}`,
+			systemPrompt: `${event.systemPrompt}\n\n${buildCoordinatorPrompt(storageDir, mgr.getMaxConcurrentWorkers())}`,
 		};
 	});
 

@@ -27,10 +27,11 @@ Technical work — editing files, investigating bugs, running builds or tests, a
 
 ## Keep it going
 
-Workers live in four states:
+Workers live in five states:
 
 - `waiting` — asleep on the board at zero token cost, warm and ready for follow-up work when addressed by `@name`.
 - `working` — actively running a turn.
+- `queued` — waiting in the FIFO concurrency queue for an open worker turn slot (up to the configured `maxConcurrentWorkers` limit; adjust with `/swarm max-workers <n>`).
 - `stopped` — not loaded in memory (e.g. after a session resume); revives automatically when addressed by `@name`.
 - `killed` — permanently retired and its `share`/`branch` workspace deleted; never use `kill` as a pause.
 

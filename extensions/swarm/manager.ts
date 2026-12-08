@@ -10,6 +10,7 @@ import {
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { SwarmBoard } from "./board.ts";
+import { DEFAULT_MAX_CONCURRENT_WORKERS, parsePositiveInt } from "./config.ts";
 import type {
 	BoardMessage,
 	ChannelInfo,
@@ -108,6 +109,8 @@ export interface SwarmManagerOptions {
 	workspacePreparer?: typeof prepareWorkspace;
 	/** Maximum number of activity log entries retained per worker (default: 200). */
 	maxLogEntries?: number;
+	/** Maximum number of workers allowed to run turns concurrently (default: 4). */
+	maxConcurrentWorkers?: number;
 	/** Initial lifecycle state of the coordinator (default: "waiting"). */
 	initialCoordinatorState?: WorkerState;
 	/** Optional extra system prompt snippet appended to spawned/revived workers (e.g. active coordinator guidelines). */
@@ -125,6 +128,9 @@ export interface ChannelOpArgs {
 export interface SwarmStatusResult {
 	title: string;
 	head: number;
+	maxConcurrentWorkers: number;
+	workingCount: number;
+	queuedCount: number;
 	workers: WorkerInfo[];
 }
 
@@ -137,9 +143,17 @@ interface WorkerRecord {
 	unsubscribeSession?: () => void;
 	cleanup?: () => Promise<void>;
 	waitAbort?: AbortController;
+	slotAbort?: AbortController;
 	pendingPrompt?: string;
 	log: WorkerActivityEntry[];
 	disposed: boolean;
+}
+
+interface TurnSlotWaiter {
+	record: WorkerRecord;
+	resolve: (acquired: boolean) => void;
+	signal: AbortSignal;
+	onAbort: () => void;
 }
 
 interface PersistedWorkerEntry {
@@ -329,6 +343,9 @@ export class SwarmManager {
 	private readonly sessionFactory: WorkerSessionFactory;
 	private readonly workspacePreparer: typeof prepareWorkspace;
 	private readonly maxLogEntries: number;
+	private maxConcurrentWorkers: number;
+	private activeWorkerTurns = 0;
+	private readonly turnSlotQueue: TurnSlotWaiter[] = [];
 
 	private readonly workers = new Map<string, WorkerRecord>();
 	private readonly listeners = new Set<() => void>();
@@ -352,6 +369,15 @@ export class SwarmManager {
 		this.sessionFactory = options.sessionFactory ?? defaultSessionFactory;
 		this.workspacePreparer = options.workspacePreparer ?? prepareWorkspace;
 		this.maxLogEntries = options.maxLogEntries ?? DEFAULT_MAX_LOG_ENTRIES;
+		if (options.maxConcurrentWorkers !== undefined) {
+			const parsedLimit = parsePositiveInt(options.maxConcurrentWorkers);
+			if (parsedLimit === undefined) {
+				throw new Error("maxConcurrentWorkers must be a positive integer (>= 1).");
+			}
+			this.maxConcurrentWorkers = parsedLimit;
+		} else {
+			this.maxConcurrentWorkers = DEFAULT_MAX_CONCURRENT_WORKERS;
+		}
 		this.coordinatorState = options.initialCoordinatorState ?? "waiting";
 		this.workerExtraSystemPrompt = options.workerExtraSystemPrompt?.trim() || undefined;
 
@@ -382,6 +408,21 @@ export class SwarmManager {
 
 	public setWorkerExtraSystemPrompt(text?: string): void {
 		this.workerExtraSystemPrompt = text?.trim() || undefined;
+	}
+
+	public getMaxConcurrentWorkers(): number {
+		return this.maxConcurrentWorkers;
+	}
+
+	public setMaxConcurrentWorkers(limit: number): void {
+		const parsedLimit = parsePositiveInt(limit);
+		if (parsedLimit === undefined) {
+			throw new Error("maxConcurrentWorkers must be a positive integer (>= 1).");
+		}
+		if (this.maxConcurrentWorkers === parsedLimit) return;
+		this.maxConcurrentWorkers = parsedLimit;
+		this.drainTurnSlotQueue();
+		this.emitChange();
 	}
 
 	public recordCoordinatorActivity(kind: WorkerActivityEntry["kind"], text: string): void {
@@ -649,13 +690,14 @@ export class SwarmManager {
 			});
 			record.info.lastSeq = briefMessage.seq;
 
+			// Start asynchronous worker execution & background board event loop
+			// (synchronous prefix acquires a concurrency slot or marks the worker queued)
+			const initialPrompt = formatBoardMessagesForPrompt([briefMessage]);
+			void this.runWorkerLoop(record, initialPrompt);
+
 			this.persistWorkers();
 			this.emitChange();
 			created.push(this.cloneWorkerInfo(record.info));
-
-			// Start asynchronous worker execution & background board event loop
-			const initialPrompt = formatBoardMessagesForPrompt([briefMessage]);
-			void this.runWorkerLoop(record, initialPrompt);
 		}
 
 		return created;
@@ -671,10 +713,20 @@ export class SwarmManager {
 	}
 
 	public getStatus(): SwarmStatusResult {
+		const workers = this.getWorkers();
+		let workingCount = 0;
+		let queuedCount = 0;
+		for (const w of workers) {
+			if (w.state === "working") workingCount++;
+			else if (w.state === "queued") queuedCount++;
+		}
 		return {
 			title: this.board.getTitle(),
 			head: this.board.getHead(),
-			workers: this.getWorkers(),
+			maxConcurrentWorkers: this.maxConcurrentWorkers,
+			workingCount,
+			queuedCount,
+			workers,
 		};
 	}
 
@@ -688,6 +740,7 @@ export class SwarmManager {
 			plan: this.board.readPlan(),
 			swarmDir: this.swarmDir,
 			coordinatorState: this.coordinatorState,
+			maxConcurrentWorkers: this.maxConcurrentWorkers,
 		};
 	}
 
@@ -801,6 +854,8 @@ export class SwarmManager {
 			record.pendingPrompt = undefined;
 			record.waitAbort?.abort();
 			record.waitAbort = undefined;
+			record.slotAbort?.abort();
+			record.slotAbort = undefined;
 
 			record.unsubscribeSession?.();
 			record.unsubscribeSession = undefined;
@@ -910,6 +965,8 @@ export class SwarmManager {
 			record.pendingPrompt = undefined;
 			record.waitAbort?.abort();
 			record.waitAbort = undefined;
+			record.slotAbort?.abort();
+			record.slotAbort = undefined;
 
 			record.unsubscribeSession?.();
 			record.unsubscribeSession = undefined;
@@ -941,6 +998,13 @@ export class SwarmManager {
 				);
 			}
 		}
+
+		while (this.turnSlotQueue.length > 0) {
+			const waiter = this.turnSlotQueue.shift()!;
+			waiter.signal.removeEventListener("abort", waiter.onAbort);
+			waiter.resolve(false);
+		}
+		this.activeWorkerTurns = 0;
 
 		await Promise.allSettled(cleanupTasks);
 		this.emitChange();
@@ -1120,11 +1184,11 @@ export class SwarmManager {
 				record.info.lastSeq = Math.max(record.info.lastSeq, maxSeq);
 			}
 
-			this.persistWorkers();
-			this.emitChange();
-
 			const initialPrompt = unread.length > 0 ? formatBoardMessagesForPrompt(unread) : undefined;
 			void this.runWorkerLoop(record, initialPrompt);
+
+			this.persistWorkers();
+			this.emitChange();
 		})();
 
 		record.reviving = reviveTask;
@@ -1137,6 +1201,76 @@ export class SwarmManager {
 		}
 	}
 
+	private tryAcquireTurnSlotSync(): boolean {
+		if (this.disposed) return false;
+		if (this.activeWorkerTurns < this.maxConcurrentWorkers && this.turnSlotQueue.length === 0) {
+			this.activeWorkerTurns += 1;
+			return true;
+		}
+		return false;
+	}
+
+	private waitForTurnSlot(record: WorkerRecord, signal: AbortSignal): Promise<boolean> {
+		if (this.disposed || record.info.state === "killed" || signal.aborted) {
+			return Promise.resolve(false);
+		}
+
+		record.info.state = "queued";
+		record.info.lastActivity = nowIso();
+		this.appendLog(
+			record,
+			"info",
+			`Queued for worker turn slot (limit: ${this.maxConcurrentWorkers})`,
+		);
+		this.emitChange();
+
+		return new Promise<boolean>((resolve) => {
+			const onAbort = () => {
+				const idx = this.turnSlotQueue.indexOf(waiter);
+				if (idx !== -1) {
+					this.turnSlotQueue.splice(idx, 1);
+				}
+				resolve(false);
+			};
+			const waiter: TurnSlotWaiter = {
+				record,
+				resolve,
+				signal,
+				onAbort,
+			};
+			this.turnSlotQueue.push(waiter);
+			signal.addEventListener("abort", onAbort, { once: true });
+		});
+	}
+
+	private releaseTurnSlot(): void {
+		this.activeWorkerTurns = Math.max(0, this.activeWorkerTurns - 1);
+		this.drainTurnSlotQueue();
+	}
+
+	private drainTurnSlotQueue(): void {
+		while (
+			!this.disposed &&
+			this.activeWorkerTurns < this.maxConcurrentWorkers &&
+			this.turnSlotQueue.length > 0
+		) {
+			const next = this.turnSlotQueue.shift()!;
+			next.signal.removeEventListener("abort", next.onAbort);
+			if (
+				next.signal.aborted ||
+				next.record.info.state === "killed" ||
+				!next.record.session
+			) {
+				next.resolve(false);
+				continue;
+			}
+			this.activeWorkerTurns += 1;
+			next.record.info.state = "working";
+			next.record.info.lastActivity = nowIso();
+			next.resolve(true);
+		}
+	}
+
 	private async runWorkerLoop(record: WorkerRecord, initialPrompt?: string): Promise<void> {
 		let nextPrompt: string | undefined = initialPrompt;
 
@@ -1145,6 +1279,26 @@ export class SwarmManager {
 				const promptToRun = nextPrompt;
 				nextPrompt = undefined;
 
+				let acquired = this.tryAcquireTurnSlotSync();
+				if (!acquired) {
+					const slotAbort = new AbortController();
+					record.slotAbort = slotAbort;
+					try {
+						acquired = await this.waitForTurnSlot(record, slotAbort.signal);
+					} finally {
+						if (record.slotAbort === slotAbort) {
+							record.slotAbort = undefined;
+						}
+					}
+				}
+
+				if (!acquired || this.disposed || record.info.state === "killed" || !record.session) {
+					if (acquired) {
+						this.releaseTurnSlot();
+					}
+					break;
+				}
+
 				record.info.state = "working";
 				record.info.lastActivity = nowIso();
 				this.emitChange();
@@ -1152,10 +1306,13 @@ export class SwarmManager {
 				try {
 					await record.session.prompt(promptToRun, { expandPromptTemplates: false });
 				} catch (err) {
-					if (this.disposed || record.info.state === "killed") break;
-					const msg = err instanceof Error ? err.message : String(err);
-					record.info.error = msg;
-					this.appendLog(record, "error", `Turn failed: ${msg}`);
+					if (!this.disposed && record.info.state !== "killed") {
+						const msg = err instanceof Error ? err.message : String(err);
+						record.info.error = msg;
+						this.appendLog(record, "error", `Turn failed: ${msg}`);
+					}
+				} finally {
+					this.releaseTurnSlot();
 				}
 
 				if (record.session?.sessionFile && record.session.sessionFile !== record.sessionFile) {

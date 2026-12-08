@@ -641,6 +641,116 @@ describe("SwarmManager", () => {
 
 		await manager.disposeAll();
 	});
+
+	it("enforces maxConcurrentWorkers with FIFO queueing, kill cleanup, and dynamic resizing", async () => {
+		const board = new SwarmBoard();
+		const sessions = new Map<string, MockWorkerSession>();
+		const startOrder: string[] = [];
+		let activeTurns = 0;
+		let peakConcurrent = 0;
+
+		const manager = new SwarmManager({
+			board,
+			cwd: "/tmp/repo",
+			maxConcurrentWorkers: 2,
+			sessionFactory: async (args) => {
+				const s = new MockWorkerSession(args, {
+					holdPrompt: true,
+					onPrompt: () => {
+						startOrder.push(args.workerName);
+						activeTurns++;
+						if (activeTurns > peakConcurrent) peakConcurrent = activeTurns;
+					},
+				});
+				const origRelease = s.releasePrompt.bind(s);
+				s.releasePrompt = () => {
+					if (s.isStreaming) activeTurns = Math.max(0, activeTurns - 1);
+					origRelease();
+				};
+				sessions.set(args.workerName, s);
+				return s;
+			},
+		});
+
+		const created = await manager.addWorker({ name: "job", n: 4, brief: "Process shard" });
+		assert.deepEqual(
+			created.map((w) => [w.name, w.state]),
+			[
+				["job-1", "working"],
+				["job-2", "working"],
+				["job-3", "queued"],
+				["job-4", "queued"],
+			],
+		);
+
+		const st1 = manager.getStatus();
+		assert.equal(st1.maxConcurrentWorkers, 2);
+		assert.equal(st1.workingCount, 2);
+		assert.equal(st1.queuedCount, 2);
+		assert.equal(manager.getSnapshot().maxConcurrentWorkers, 2);
+		assert.deepEqual(startOrder, ["job-1", "job-2"]);
+		assert.equal(peakConcurrent, 2);
+
+		// Completing job-1 promotes job-3 (FIFO) while job-4 remains queued
+		sessions.get("job-1")!.releasePrompt();
+		await waitForCondition(
+			() =>
+				manager.getWorker("job-1")?.state === "waiting" &&
+				manager.getWorker("job-3")?.state === "working" &&
+				startOrder.length === 3,
+		);
+		assert.deepEqual(startOrder, ["job-1", "job-2", "job-3"]);
+		assert.equal(manager.getWorker("job-4")?.state, "queued");
+		assert.equal(peakConcurrent, 2);
+
+		// Raising maxConcurrentWorkers to 3 immediately promotes queued job-4
+		manager.setMaxConcurrentWorkers(3);
+		await waitForCondition(
+			() => manager.getWorker("job-4")?.state === "working" && startOrder.length === 4,
+		);
+		assert.deepEqual(startOrder, ["job-1", "job-2", "job-3", "job-4"]);
+		assert.equal(manager.getStatus().workingCount, 3);
+		assert.equal(manager.getStatus().queuedCount, 0);
+
+		// Lowering maxConcurrentWorkers to 1 does not kill active turns, but queues new work
+		manager.setMaxConcurrentWorkers(1);
+		assert.equal(manager.getWorker("job-2")?.state, "working");
+		assert.equal(manager.getWorker("job-3")?.state, "working");
+		assert.equal(manager.getWorker("job-4")?.state, "working");
+
+		// Add two more workers -> both queued while 3 turns still run
+		await manager.addWorker({ name: "extra", n: 2, brief: "Extra work" });
+		assert.equal(manager.getWorker("extra-1")?.state, "queued");
+		assert.equal(manager.getWorker("extra-2")?.state, "queued");
+
+		// Killing queued extra-1 removes it cleanly without leaking slots
+		await manager.killWorker("extra-1");
+		assert.equal(manager.getWorker("extra-1")?.state, "killed");
+		assert.equal(manager.getWorker("extra-2")?.state, "queued");
+
+		// Release job-2, job-3, job-4 -> once active turns drop below 1, extra-2 runs
+		sessions.get("job-2")!.releasePrompt();
+		sessions.get("job-3")!.releasePrompt();
+		await waitForCondition(
+			() =>
+				manager.getWorker("job-2")?.state === "waiting" &&
+				manager.getWorker("job-3")?.state === "waiting",
+		);
+		// Still 1 working (job-4) so extra-2 remains queued
+		assert.equal(manager.getWorker("extra-2")?.state, "queued");
+
+		// Killing working job-4 frees the last slot and immediately wakes extra-2
+		await manager.killWorker("job-4");
+		await waitForCondition(() => manager.getWorker("extra-2")?.state === "working");
+		assert.equal(sessions.get("extra-2")!.prompts.length, 1);
+
+		sessions.get("extra-2")!.releasePrompt();
+		await waitForCondition(() => manager.getWorker("extra-2")?.state === "waiting");
+
+		assert.throws(() => manager.setMaxConcurrentWorkers(0), /positive integer/);
+
+		await manager.disposeAll();
+	});
 });
 
 describe("prepareWorkspace", () => {
