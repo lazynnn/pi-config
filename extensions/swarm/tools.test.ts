@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import tpsTrackerExtension from "../tps-tracker/index.ts";
 import { SwarmBoard } from "./board.ts";
 import {
 	createSwarmBoardComponent,
@@ -1477,6 +1478,230 @@ describe("swarm extension wiring (index.ts)", () => {
 				`Expected local datetime ${expectedDateTime} in zoomed inspector`,
 			);
 			assert.ok(!zoomed.includes(utcSample));
+		} finally {
+			comp.dispose();
+		}
+	});
+
+	it("detects tps-tracker regardless of extension load order and renders worker avg TPS on Swarm Board", async () => {
+		const createBus = () => {
+			const listeners = new Map<string, Set<(...args: any[]) => void>>();
+			return {
+				on(event: string, fn: (...args: any[]) => void) {
+					let set = listeners.get(event);
+					if (!set) {
+						set = new Set();
+						listeners.set(event, set);
+					}
+					set.add(fn);
+					return () => set!.delete(fn);
+				},
+				emit(event: string, ...args: any[]) {
+					for (const fn of [...(listeners.get(event) ?? [])]) {
+						fn(...args);
+					}
+				},
+			};
+		};
+
+		const runLoadOrderCheck = async (order: "tps-first" | "swarm-first" | "cmd-fallback" | "none") => {
+			const tmpCwd = await fs.mkdtemp(path.join(os.tmpdir(), `pi-swarm-tps-det-${order}-`));
+			try {
+				const bus = createBus();
+				const commands = new Map<string, any>();
+				const handlers = new Map<string, Array<(...args: any[]) => any>>();
+				const mockPi: any = {
+					events: bus,
+					registerTool: () => {},
+					registerCommand: (name: string, def: any) => commands.set(name, def),
+					registerShortcut: () => {},
+					getCommands: () =>
+						order === "cmd-fallback"
+							? [{ name: "tps" }]
+							: Array.from(commands.keys(), (name) => ({ name })),
+					appendEntry: () => {},
+					on: (event: string, fn: (...args: any[]) => any) => {
+						const list = handlers.get(event) ?? [];
+						list.push(fn);
+						handlers.set(event, list);
+						return () => {};
+					},
+					sendUserMessage: () => {},
+				};
+
+				if (order === "tps-first") {
+					tpsTrackerExtension(mockPi);
+					swarmExtension(mockPi);
+				} else if (order === "swarm-first") {
+					swarmExtension(mockPi);
+					tpsTrackerExtension(mockPi);
+				} else {
+					swarmExtension(mockPi);
+				}
+
+				let capturedSnapshot: any;
+				const mockCtx: any = {
+					cwd: tmpCwd,
+					hasUI: true,
+					model: { provider: "anthropic", id: "claude-sonnet-4" },
+					modelRegistry: createMockRegistry(),
+					sessionManager: {
+						getSessionId: () => `sess-${order}`,
+						getSessionFile: () => undefined,
+						getEntries: () => [],
+					},
+					isIdle: () => true,
+					ui: {
+						notify: () => {},
+						setStatus: () => {},
+						custom: async (factory: any) => {
+							const fakeTheme = {
+								fg: (_c: string, t: string) => t,
+								bg: (_c: string, t: string) => t,
+								bold: (t: string) => t,
+							};
+							const comp = factory(
+								{ requestRender: () => {}, terminal: { rows: 40 } },
+								fakeTheme,
+								{},
+								() => {},
+							);
+							comp.dispose?.();
+						},
+					},
+				};
+
+				for (const fn of handlers.get("session_start") ?? []) {
+					await fn({}, mockCtx);
+				}
+				await commands.get("swarm").handler("Check TPS detection", mockCtx);
+
+				// Spy on SwarmManager.prototype.getSnapshot via board open
+				const origGetSnap = SwarmManager.prototype.getSnapshot;
+				SwarmManager.prototype.getSnapshot = function () {
+					capturedSnapshot = origGetSnap.call(this);
+					return capturedSnapshot;
+				};
+				try {
+					await commands.get("swarm").handler("board", mockCtx);
+				} finally {
+					SwarmManager.prototype.getSnapshot = origGetSnap;
+				}
+
+				for (const fn of handlers.get("session_shutdown") ?? []) {
+					await fn({}, mockCtx);
+				}
+				return capturedSnapshot?.tpsEnabled;
+			} finally {
+				await fs.rm(tmpCwd, { recursive: true, force: true }).catch(() => {});
+			}
+		};
+
+		assert.equal(await runLoadOrderCheck("tps-first"), true);
+		assert.equal(await runLoadOrderCheck("swarm-first"), true);
+		assert.equal(await runLoadOrderCheck("cmd-fallback"), true);
+		assert.equal(await runLoadOrderCheck("none"), false);
+
+		// Board UI rendering for worker cards + Inspector (workers only, not coordinator)
+		const nowIso = new Date().toISOString();
+		const fakeTheme = {
+			fg: (_c: string, t: string) => t,
+			bg: (_c: string, t: string) => t,
+			bold: (t: string) => t,
+		};
+		const snapshot: any = {
+			title: "TPS Board",
+			head: 1,
+			channels: [],
+			messages: [
+				{
+					seq: 1,
+					agent: "dev-1",
+					channel: "main",
+					text: "@coordinator done",
+					time: nowIso,
+					mentions: ["coordinator"],
+					channelMentions: [],
+				},
+			],
+			workers: [
+				{
+					name: "dev-1",
+					role: "dev",
+					state: "waiting",
+					model: "anthropic/claude-sonnet-4",
+					workspaceMode: "inherit",
+					workspacePath: "/tmp/repo",
+					channels: [],
+					owner: "coordinator",
+					lastSeq: 1,
+					lastActivity: nowIso,
+					createdAt: nowIso,
+				},
+				{
+					name: "dev-2",
+					role: "dev",
+					state: "working",
+					model: "anthropic/claude-sonnet-4",
+					workspaceMode: "inherit",
+					workspacePath: "/tmp/repo",
+					channels: [],
+					owner: "coordinator",
+					lastSeq: 0,
+					lastActivity: nowIso,
+					createdAt: nowIso,
+				},
+			],
+			plan: null,
+			coordinatorState: "waiting",
+			tpsEnabled: true,
+			workerAvgTps: {
+				coordinator: 99.9, // must be ignored (workers only)
+				"dev-1": 42.34,
+				"dev-2": 55.0,
+			},
+		};
+
+		const comp = createSwarmBoardComponent({
+			tui: { requestRender: () => {}, terminal: { rows: 40 } } as any,
+			theme: fakeTheme as any,
+			done: () => {},
+			getSnapshot: () => snapshot,
+			getWorkerLog: () => [],
+			subscribe: () => () => {},
+			onPost: () => {},
+		});
+
+		try {
+			// Roster cards: dev-1 has posted -> "⚡42.3/s · <rel>"; dev-2 never posted -> "⚡55.0 tok/s"
+			const boardRender = comp.render(120).join("\n");
+			assert.match(boardRender, /⚡42\.3\/s · \d+[smhd]/);
+			assert.ok(boardRender.includes("⚡55.0 tok/s"));
+			assert.ok(!boardRender.includes("99.9"));
+
+			// Focus Roster (coordinator selected) -> Inspector must NOT show coordinator TPS
+			comp.handleInput?.("\t");
+			const coordInspector = comp.render(120).join("\n");
+			assert.ok(!coordInspector.includes("99.9"));
+
+			// Move to dev-2 (sorted first because working) -> inline Inspector shows ⚡55.0 tok/s
+			comp.handleInput?.("j");
+			const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+			const dev2Inspector = stripAnsi(comp.render(120).join("\n"));
+			assert.ok(dev2Inspector.includes("Inspector · dev-2 (working) · claude-sonnet-4 · ⚡55.0 tok/s"));
+
+			// Move to dev-1 and zoom -> zoomed Inspector header & Avg TPS line show ⚡42.3 tok/s
+			comp.handleInput?.("j");
+			comp.handleInput?.("z");
+			const dev1Zoomed = comp.render(120).join("\n");
+			assert.ok(dev1Zoomed.includes("⚡42.3 tok/s"));
+			assert.ok(dev1Zoomed.includes("Avg TPS: ⚡42.3 tok/s"));
+
+			// When tpsEnabled is false, no TPS appears anywhere
+			snapshot.tpsEnabled = false;
+			comp.handleInput?.("z"); // unzoom
+			const disabledRender = comp.render(120).join("\n");
+			assert.ok(!disabledRender.includes("⚡"));
 		} finally {
 			comp.dispose();
 		}

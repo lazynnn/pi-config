@@ -751,6 +751,87 @@ describe("SwarmManager", () => {
 
 		await manager.disposeAll();
 	});
+
+	it("tracks and persists worker avg TPS only when tpsTrackingEnabled is true", async () => {
+		const swarmDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-swarm-tps-"));
+		try {
+			// 1. Disabled by default: ignores session TPS events and omits workerAvgTps
+			const disabledBoard = new SwarmBoard();
+			const disabledSessions = new Map<string, MockWorkerSession>();
+			const disabledMgr = new SwarmManager({
+				board: disabledBoard,
+				cwd: "/tmp/repo",
+				sessionFactory: async (args) => {
+					const s = new MockWorkerSession(args);
+					disabledSessions.set(args.workerName, s);
+					return s;
+				},
+			});
+			await disabledMgr.addWorker({ name: "idle-w", brief: "Check" });
+			const ds = disabledSessions.get("idle-w")!;
+			ds.emit({ type: "agent_start" });
+			ds.emit({ type: "turn_start" });
+			await new Promise((r) => setTimeout(r, 20));
+			ds.emit({ type: "message_end", message: { role: "assistant", usage: { output: 100 } } });
+			ds.emit({ type: "agent_end", messages: [] });
+			assert.equal(disabledMgr.getSnapshot().tpsEnabled, false);
+			assert.equal(disabledMgr.getSnapshot().workerAvgTps, undefined);
+			await disabledMgr.disposeAll();
+
+			// 2. Enabled: updates live mid-turn, commits on agent_end, persists across reload
+			const board1 = new SwarmBoard({ storageDir: swarmDir });
+			const sessions1 = new Map<string, MockWorkerSession>();
+			const mgr1 = new SwarmManager({
+				board: board1,
+				cwd: "/tmp/repo",
+				swarmDir,
+				tpsTrackingEnabled: true,
+				sessionFactory: async (args) => {
+					const s = new MockWorkerSession(args);
+					sessions1.set(args.workerName, s);
+					return s;
+				},
+			});
+			await mgr1.addWorker({ name: "speedy", brief: "Build" });
+			const s1 = sessions1.get("speedy")!;
+			s1.emit({ type: "agent_start" });
+			s1.emit({ type: "turn_start" });
+			await new Promise((r) => setTimeout(r, 25));
+			s1.emit({ type: "message_end", message: { role: "assistant", usage: { output: 50 } } });
+
+			// Live avg TPS available mid-turn before agent_end
+			const midSnap = mgr1.getSnapshot();
+			assert.equal(midSnap.tpsEnabled, true);
+			const midTps = midSnap.workerAvgTps?.speedy;
+			assert.ok(typeof midTps === "number" && midTps > 0);
+			assert.equal(midSnap.workerAvgTps?.coordinator, undefined);
+
+			// Tool status output stays untouched (no avgTps on WorkerInfo)
+			const statusObj = mgr1.getStatus();
+			assert.equal("avgTps" in statusObj.workers[0], false);
+
+			s1.emit({ type: "agent_end", messages: [] });
+			const finalTps = mgr1.getSnapshot().workerAvgTps?.speedy;
+			assert.ok(typeof finalTps === "number" && finalTps > 0);
+			await mgr1.disposeAll();
+
+			// 3. Reloading persisted workers restores saved TPS history
+			const board2 = new SwarmBoard({ storageDir: swarmDir });
+			const mgr2 = new SwarmManager({
+				board: board2,
+				cwd: "/tmp/repo",
+				swarmDir,
+				tpsTrackingEnabled: true,
+				sessionFactory: async (args) => new MockWorkerSession(args),
+			});
+			const restoredSnap = mgr2.getSnapshot();
+			assert.equal(restoredSnap.tpsEnabled, true);
+			assert.equal(restoredSnap.workerAvgTps?.speedy, finalTps);
+			await mgr2.disposeAll();
+		} finally {
+			await fs.rm(swarmDir, { recursive: true, force: true }).catch(() => {});
+		}
+	});
 });
 
 describe("prepareWorkspace", () => {

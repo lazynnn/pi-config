@@ -8,36 +8,47 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Text, Container } from "@earendil-works/pi-tui";
 import * as asciichart from "asciichart";
+import {
+    DEFAULT_MAX_WINDOW_SIZE,
+    TPS_TRACKER_PING_EVENT,
+    TPS_TRACKER_READY_EVENT,
+    TpsTracker,
+    type TpsRecord,
+} from "./tracker.ts";
 
-interface TpsRecord {
-    idx: number;
-    tps: number;
-    outputTokens: number;
-    seconds: number;
-}
-
-interface RequestTps {
-    tps: number;
-    outputTokens: number;
-    seconds: number;
-}
+export {
+    DEFAULT_MAX_WINDOW_SIZE,
+    TPS_TRACKER_PING_EVENT,
+    TPS_TRACKER_READY_EVENT,
+    TpsTracker,
+    type RequestTps,
+    type TpsRecord,
+} from "./tracker.ts";
 
 export default function(pi: ExtensionAPI) {
     const EXTENSION_TYPE: string = "lazy.pi.tps.tracker";
-    const MAX_WINDOW_SIZE: number = 30;
-    const tpsHistory: TpsRecord[] = [];
-    let counter: number = 1;
-    let inAgentStep: boolean = false;
-    let requestStart: number | null = null;
-    let stepRequests: RequestTps[] = [];
+    const MAX_WINDOW_SIZE: number = DEFAULT_MAX_WINDOW_SIZE;
+    const tracker = new TpsTracker(MAX_WINDOW_SIZE);
+
+    const announceReady = () => {
+        pi.events?.emit(TPS_TRACKER_READY_EVENT, { version: 1 });
+    };
+
+    // Announce presence to peer extensions (e.g., swarm) regardless of load order.
+    pi.events?.on(TPS_TRACKER_PING_EVENT, () => {
+        announceReady();
+    });
+    announceReady();
 
     pi.on(
         "session_start",
         (_event: SessionStartEvent, _ctx: ExtensionContext) => {
+            announceReady();
             try {
                 const entries = _ctx.sessionManager
                     .getEntries()
                     .slice(-MAX_WINDOW_SIZE);
+                const restored: TpsRecord[] = [];
                 for (const entry of entries) {
                     // Look for our custom entry type
                     if (
@@ -46,20 +57,21 @@ export default function(pi: ExtensionAPI) {
                         entry.data
                     ) {
                         const data = entry.data as TpsRecord;
-                        tpsHistory.push({
+                        restored.push({
                             idx: data.idx,
                             tps: data.tps,
                             outputTokens: data.outputTokens,
                             seconds: data.seconds,
                         });
-                        ++counter;
                     }
                 }
+                tracker.restoreHistory(restored);
 
-                if (_ctx.hasUI && tpsHistory.length > 0) {
+                const last = tracker.getLastRecord();
+                if (_ctx.hasUI && last) {
                     _ctx.ui.setStatus(
                         "tps",
-                        `⚡${tpsHistory.at(-1)?.tps.toFixed(1)} tok/s`,
+                        `⚡${last.tps.toFixed(1)} tok/s`,
                     );
                 }
             } catch {
@@ -70,92 +82,42 @@ export default function(pi: ExtensionAPI) {
 
     // start of agent step
     pi.on("agent_start", () => {
-        inAgentStep = true;
-        requestStart = null;
-        stepRequests = [];
+        tracker.onAgentStart();
     });
 
     // start of each turn / request in the step
     pi.on("turn_start", () => {
-        if (!inAgentStep) {
-            return;
-        }
-        requestStart = Date.now();
+        tracker.onTurnStart();
     });
 
     // refine start timestamp to when the provider HTTP request is actually sent
     pi.on("before_provider_request", () => {
-        if (!inAgentStep || requestStart === null) {
-            return;
-        }
-        requestStart = Date.now();
+        tracker.onBeforeProviderRequest();
     });
 
     // end of each assistant message (before any tool execution)
     pi.on("message_end", (event: MessageEndEvent, ctx: ExtensionContext) => {
-        if (!inAgentStep || requestStart === null) {
+        const res = tracker.onMessageEnd(event.message);
+        if (!res) {
             return;
         }
-        if (event.message.role !== "assistant") {
-            return;
-        }
-
-        const elapsedSeconds = (Date.now() - requestStart) / 1000;
-        requestStart = null;
-        if (elapsedSeconds <= 0) {
-            return;
-        }
-
-        const outputTokens =
-            (event.message as { usage?: { output?: number } })?.usage?.output || 0;
-        if (outputTokens <= 0) {
-            return;
-        }
-
-        const tps = outputTokens / elapsedSeconds;
-        stepRequests.push({
-            tps,
-            outputTokens,
-            seconds: elapsedSeconds,
-        });
 
         if (ctx.hasUI) {
-            const avgSoFar =
-                stepRequests.reduce((sum, r) => sum + r.tps, 0) / stepRequests.length;
-            ctx.ui.setStatus("tps", `⚡${avgSoFar.toFixed(1)} tok/s`);
+            ctx.ui.setStatus("tps", `⚡${res.stepAvgTps.toFixed(1)} tok/s`);
         }
     });
 
     // end of agent step: average all recorded request TPS values
     pi.on("agent_end", (_event: AgentEndEvent, _ctx: ExtensionContext) => {
-        inAgentStep = false;
-        requestStart = null;
-        if (stepRequests.length === 0) {
+        const record = tracker.onAgentEnd();
+        if (!record) {
             return;
         }
 
-        const avgTps =
-            stepRequests.reduce((sum, r) => sum + r.tps, 0) / stepRequests.length;
-        const totalOutputTokens = stepRequests.reduce(
-            (sum, r) => sum + r.outputTokens,
-            0,
-        );
-        const totalSeconds = stepRequests.reduce((sum, r) => sum + r.seconds, 0);
-        stepRequests = [];
-
-        if (tpsHistory.length >= MAX_WINDOW_SIZE) {
-            tpsHistory.shift();
-        }
-        tpsHistory.push({
-            idx: counter++,
-            tps: avgTps,
-            outputTokens: totalOutputTokens,
-            seconds: totalSeconds,
-        });
-        pi.appendEntry(EXTENSION_TYPE, tpsHistory.at(-1));
+        pi.appendEntry(EXTENSION_TYPE, record);
 
         if (_ctx.hasUI) {
-            _ctx.ui.setStatus("tps", `⚡${avgTps.toFixed(1)} tok/s`);
+            _ctx.ui.setStatus("tps", `⚡${record.tps.toFixed(1)} tok/s`);
         }
     });
 
@@ -163,6 +125,7 @@ export default function(pi: ExtensionAPI) {
     pi.registerCommand("tps", {
         description: "Show recent token/s trend line chart for this session",
         handler: async (_args, _ctx) => {
+            const tpsHistory = tracker.getHistory();
             if (!_ctx.hasUI) {
                 console.log(
                     `Last turn: ${tpsHistory.length > 0 ? `${tpsHistory.at(-1)?.tps.toFixed(1)} tok/s` : "No turns yet"}`,
@@ -186,8 +149,7 @@ export default function(pi: ExtensionAPI) {
                 format: (x: number) => x.toFixed(1).padStart(6, " "),
             });
 
-            const avgTps =
-                tpsHistory.reduce((a, b) => a + b.tps, 0) / tpsHistory.length;
+            const avgTps = tracker.getSessionAvgTps() ?? 0;
             const lastRecord = tpsHistory.at(-1)!;
 
             const reportLines = [

@@ -9,6 +9,7 @@ import {
 	SessionManager,
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { type TpsRecord, TpsTracker } from "../tps-tracker/tracker.ts";
 import type { SwarmBoard } from "./board.ts";
 import { DEFAULT_MAX_CONCURRENT_WORKERS, parsePositiveInt } from "./config.ts";
 import type {
@@ -115,6 +116,8 @@ export interface SwarmManagerOptions {
 	initialCoordinatorState?: WorkerState;
 	/** Optional extra system prompt snippet appended to spawned/revived workers (e.g. active coordinator guidelines). */
 	workerExtraSystemPrompt?: string;
+	/** Whether worker TPS tracking is enabled (active when tps-tracker is detected). */
+	tpsTrackingEnabled?: boolean;
 }
 
 export type ChannelOperation = "create" | "list" | "subscribe" | "unsubscribe" | "archive";
@@ -146,6 +149,7 @@ interface WorkerRecord {
 	slotAbort?: AbortController;
 	pendingPrompt?: string;
 	log: WorkerActivityEntry[];
+	tpsTracker: TpsTracker;
 	disposed: boolean;
 }
 
@@ -160,6 +164,7 @@ interface PersistedWorkerEntry {
 	info: WorkerInfo;
 	sessionFile?: string;
 	brief?: string;
+	tpsHistory?: TpsRecord[];
 }
 
 function messageAddressesWorker(msg: BoardMessage, info: WorkerInfo): boolean {
@@ -352,6 +357,7 @@ export class SwarmManager {
 	private readonly coordinatorLog: WorkerActivityEntry[] = [];
 	private coordinatorState: WorkerState = "waiting";
 	private workerExtraSystemPrompt?: string;
+	private tpsTrackingEnabled = false;
 	private unsubscribeBoard?: () => void;
 	private disposed = false;
 
@@ -380,6 +386,7 @@ export class SwarmManager {
 		}
 		this.coordinatorState = options.initialCoordinatorState ?? "waiting";
 		this.workerExtraSystemPrompt = options.workerExtraSystemPrompt?.trim() || undefined;
+		this.tpsTrackingEnabled = Boolean(options.tpsTrackingEnabled);
 
 		this.loadPersistedWorkers();
 
@@ -408,6 +415,17 @@ export class SwarmManager {
 
 	public setWorkerExtraSystemPrompt(text?: string): void {
 		this.workerExtraSystemPrompt = text?.trim() || undefined;
+	}
+
+	public isTpsTrackingEnabled(): boolean {
+		return this.tpsTrackingEnabled;
+	}
+
+	public setTpsTrackingEnabled(enabled: boolean): void {
+		const next = Boolean(enabled);
+		if (this.tpsTrackingEnabled === next) return;
+		this.tpsTrackingEnabled = next;
+		this.emitChange();
 	}
 
 	public getMaxConcurrentWorkers(): number {
@@ -662,6 +680,7 @@ export class SwarmManager {
 				brief: spec.brief,
 				cleanup: prepared.cleanup,
 				log: [],
+				tpsTracker: new TpsTracker(),
 				disposed: false,
 			};
 
@@ -731,6 +750,16 @@ export class SwarmManager {
 	}
 
 	public getSnapshot(): SwarmSnapshot {
+		let workerAvgTps: Record<string, number> | undefined;
+		if (this.tpsTrackingEnabled) {
+			workerAvgTps = {};
+			for (const [name, record] of this.workers) {
+				const avg = record.tpsTracker.getLiveAvgTps();
+				if (typeof avg === "number" && Number.isFinite(avg) && avg > 0) {
+					workerAvgTps[name] = avg;
+				}
+			}
+		}
 		return {
 			title: this.board.getTitle(),
 			head: this.board.getHead(),
@@ -741,6 +770,8 @@ export class SwarmManager {
 			swarmDir: this.swarmDir,
 			coordinatorState: this.coordinatorState,
 			maxConcurrentWorkers: this.maxConcurrentWorkers,
+			tpsEnabled: this.tpsTrackingEnabled,
+			...(workerAvgTps ? { workerAvgTps } : {}),
 		};
 	}
 
@@ -1025,10 +1056,12 @@ export class SwarmManager {
 			for (const record of this.workers.values()) {
 				const sessionFile = record.session?.sessionFile ?? record.sessionFile;
 				record.sessionFile = sessionFile;
+				const tpsHistory = record.tpsTracker.getHistory();
 				entries.push({
 					info: this.cloneWorkerInfo(record.info),
 					sessionFile,
 					brief: record.brief,
+					...(tpsHistory.length > 0 ? { tpsHistory } : {}),
 				});
 			}
 			const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
@@ -1061,12 +1094,18 @@ export class SwarmManager {
 					state: restoredState,
 				};
 
+				const tpsTracker = new TpsTracker();
+				if (Array.isArray(entry.tpsHistory)) {
+					tpsTracker.restoreHistory(entry.tpsHistory);
+				}
+
 				const record: WorkerRecord = {
 					info,
 					session: undefined,
 					sessionFile: typeof entry.sessionFile === "string" ? entry.sessionFile : undefined,
 					brief: typeof entry.brief === "string" ? entry.brief : undefined,
 					log: [],
+					tpsTracker,
 					disposed: false,
 				};
 
@@ -1388,6 +1427,25 @@ export class SwarmManager {
 		if (!event || typeof event !== "object") return;
 
 		switch (event.type) {
+			case "agent_start": {
+				if (this.tpsTrackingEnabled) {
+					record.tpsTracker.onAgentStart();
+				}
+				break;
+			}
+			case "turn_start": {
+				if (this.tpsTrackingEnabled) {
+					record.tpsTracker.onTurnStart();
+				}
+				break;
+			}
+			case "agent_end": {
+				if (this.tpsTrackingEnabled && record.tpsTracker.onAgentEnd()) {
+					this.persistWorkers();
+					this.emitChange();
+				}
+				break;
+			}
 			case "tool_execution_start": {
 				const argsSummary = summarizeArgs(event.args);
 				const text = argsSummary ? `▶ ${event.toolName} ${argsSummary}` : `▶ ${event.toolName}`;
@@ -1406,19 +1464,26 @@ export class SwarmManager {
 			}
 			case "message_end": {
 				const msg = event.message;
+				let changed = false;
+				if (this.tpsTrackingEnabled && record.tpsTracker.onMessageEnd(msg)) {
+					changed = true;
+				}
 				if (msg && msg.role === "assistant") {
 					const text = extractAssistantText(msg);
 					if (text) {
 						const clipped = text.length > 400 ? `${text.slice(0, 397)}...` : text;
 						this.appendLog(record, "message", clipped);
 						record.info.lastActivity = nowIso();
-						this.emitChange();
+						changed = true;
 					}
 					if (msg.stopReason === "error" && msg.errorMessage) {
 						record.info.error = String(msg.errorMessage);
 						this.appendLog(record, "error", String(msg.errorMessage));
-						this.emitChange();
+						changed = true;
 					}
+				}
+				if (changed) {
+					this.emitChange();
 				}
 				break;
 			}

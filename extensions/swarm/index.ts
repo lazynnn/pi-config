@@ -11,6 +11,10 @@ import {
 	type SessionStartEvent,
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import {
+	TPS_TRACKER_PING_EVENT,
+	TPS_TRACKER_READY_EVENT,
+} from "../tps-tracker/tracker.ts";
 import { SwarmBoard } from "./board.ts";
 import { createSwarmBoardComponent, formatSwarmStatus } from "./board-ui.ts";
 import {
@@ -175,10 +179,44 @@ export default function (pi: ExtensionAPI) {
 	let pendingWakeupInfo: { seq: number; agent: string } | undefined;
 	let workerExtraSystemPrompt: string | undefined;
 	let runtimeMaxConcurrentWorkers: number | undefined;
+	let tpsTrackerDetected = false;
 
 	const NO_ACTIVE_SWARM_MSG =
 		"No active swarm in this session. Start one with /swarm <task>.";
 	const WAKEUP_DEBOUNCE_MS = 150;
+
+	pi.events?.on(TPS_TRACKER_READY_EVENT, () => {
+		tpsTrackerDetected = true;
+		manager?.setTpsTrackingEnabled(true);
+	});
+
+	function detectTpsTracker(): boolean {
+		if (tpsTrackerDetected) {
+			manager?.setTpsTrackingEnabled(true);
+			return true;
+		}
+		try {
+			pi.events?.emit(TPS_TRACKER_PING_EVENT);
+		} catch {
+			// Ignore event bus errors in minimal harnesses
+		}
+		if (!tpsTrackerDetected) {
+			try {
+				const cmds = pi.getCommands?.();
+				if (Array.isArray(cmds) && cmds.some((c) => c?.name === "tps")) {
+					tpsTrackerDetected = true;
+				}
+			} catch {
+				// Ignore if getCommands is unavailable during early load
+			}
+		}
+		if (tpsTrackerDetected) {
+			manager?.setTpsTrackingEnabled(true);
+		}
+		return tpsTrackerDetected;
+	}
+
+	detectTpsTracker();
 
 	function resolveEffectiveMaxWorkers(cwd: string): {
 		maxConcurrentWorkers: number;
@@ -264,8 +302,10 @@ export default function (pi: ExtensionAPI) {
 
 	function ensureManager(ctx: ExtensionContext): SwarmManager {
 		lastCtx = ctx;
+		const tpsEnabled = detectTpsTracker();
 		const sessionId = sanitizeSessionId(ctx.sessionManager.getSessionId?.());
 		if (manager && managerSessionId === sessionId) {
+			manager.setTpsTrackingEnabled(tpsEnabled);
 			return manager;
 		}
 
@@ -289,6 +329,7 @@ export default function (pi: ExtensionAPI) {
 			swarmDir: storageDir,
 			modelRegistry: ctx.modelRegistry,
 			maxConcurrentWorkers,
+			tpsTrackingEnabled: tpsEnabled,
 			initialCoordinatorState: coordinatorBusy ? "working" : "waiting",
 			workerExtraSystemPrompt,
 			getCoordinatorModel: () => (lastCtx ?? ctx).model,
@@ -360,6 +401,7 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		const mgr = manager ?? ensureManager(ctx);
+		mgr.setTpsTrackingEnabled(detectTpsTracker());
 		boardOverlayOpen = true;
 		try {
 			await ctx.ui.custom<void>(
@@ -591,6 +633,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", (_event: SessionStartEvent, ctx: ExtensionContext) => {
 		lastCtx = ctx;
 		coordinatorBusy = false;
+		detectTpsTracker();
 		const sessionId = sanitizeSessionId(ctx.sessionManager.getSessionId?.());
 		if (manager && managerSessionId !== sessionId) {
 			void disposeManager(ctx);

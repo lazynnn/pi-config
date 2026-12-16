@@ -426,17 +426,44 @@ export function formatDateTimeLocal(raw: unknown): string {
 	return trimmed;
 }
 
-function formatRelativeTime(raw: unknown): string {
+function formatRelativeTimeCompact(raw: unknown): string {
 	if (typeof raw !== "string" || !raw) return "";
 	const parsed = parseTimestamp(raw.trim());
 	if (!parsed) return "";
 	const diffSec = Math.max(0, Math.floor((Date.now() - parsed.getTime()) / 1000));
-	if (diffSec < 60) return `${diffSec}s ago`;
+	if (diffSec < 60) return `${diffSec}s`;
 	const diffMin = Math.floor(diffSec / 60);
-	if (diffMin < 60) return `${diffMin}m ago`;
+	if (diffMin < 60) return `${diffMin}m`;
 	const diffHr = Math.floor(diffMin / 60);
-	if (diffHr < 24) return `${diffHr}h ago`;
-	return `${Math.floor(diffHr / 24)}d ago`;
+	if (diffHr < 24) return `${diffHr}h`;
+	return `${Math.floor(diffHr / 24)}d`;
+}
+
+function formatRelativeTime(raw: unknown): string {
+	const compact = formatRelativeTimeCompact(raw);
+	return compact ? `${compact} ago` : "";
+}
+
+function formatCompactTps(tps: number): string {
+	return `⚡${tps.toFixed(1)}/s`;
+}
+
+function formatFullTps(tps: number): string {
+	return `⚡${tps.toFixed(1)} tok/s`;
+}
+
+function getWorkerAvgTps(
+	snapshot: SwarmSnapshot | null | undefined,
+	name: string,
+): number | undefined {
+	if (!snapshot || name === "coordinator" || snapshot.tpsEnabled === false) {
+		return undefined;
+	}
+	const val = snapshot.workerAvgTps?.[name];
+	if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+		return val;
+	}
+	return undefined;
 }
 
 function shortModelName(model: unknown): string {
@@ -1208,12 +1235,21 @@ export function createSwarmBoardComponent(
 					stateText = theme.fg("dim", "✖ killed");
 				}
 
-				const rel = formatRelativeTime(lastPosted.get(member.name));
-				const relText = rel ? theme.fg("dim", `posted ${rel}`) : "";
+				const avgTps = getWorkerAvgTps(snapshot, member.name);
+				let metaText: string;
+				if (avgTps !== undefined) {
+					const shortRel = formatRelativeTimeCompact(lastPosted.get(member.name));
+					metaText = shortRel
+						? `${theme.fg("accent", formatCompactTps(avgTps))} ${theme.fg("dim", `· ${shortRel}`)}`
+						: theme.fg("accent", formatFullTps(avgTps));
+				} else {
+					const rel = formatRelativeTime(lastPosted.get(member.name));
+					metaText = rel ? theme.fg("dim", `posted ${rel}`) : "";
+				}
 
 				const c0 = `${bee[0]} ${fitWidth(`${nameText}${selMark}`, textWidth)} `;
 				const c1 = `${bee[1]} ${fitWidth(stateText, textWidth)} `;
-				const c2 = `${bee[2]} ${fitWidth(relText, textWidth)} `;
+				const c2 = `${bee[2]} ${fitWidth(metaText, textWidth)} `;
 
 				line0Parts.push(fitWidth(c0, cardWidth));
 				line1Parts.push(fitWidth(c1, cardWidth));
@@ -1346,8 +1382,13 @@ export function createSwarmBoardComponent(
 			);
 			const coordState = getCoordinatorState(snapshot);
 			const workerName = worker ? safeNonEmptyStr(worker.name, "worker") : "coordinator";
+			const workerTps = worker ? getWorkerAvgTps(snapshot, workerName) : undefined;
+			const tpsSuffix =
+				workerTps !== undefined
+					? ` ${theme.fg("dim", "·")} ${theme.fg("accent", formatFullTps(workerTps))}`
+					: "";
 			const headerText = worker
-				? `${theme.bold("Inspector")} ${theme.fg("dim", "·")} ${colorizeWorker(workerName, workerName, true)} ${theme.fg("muted", `(${safeNonEmptyStr(worker.state, "waiting")})`)} ${theme.fg("dim", "·")} ${theme.fg("muted", shortModelName(worker.model) || "default")}`
+				? `${theme.bold("Inspector")} ${theme.fg("dim", "·")} ${colorizeWorker(workerName, workerName, true)} ${theme.fg("muted", `(${safeNonEmptyStr(worker.state, "waiting")})`)} ${theme.fg("dim", "·")} ${theme.fg("muted", shortModelName(worker.model) || "default")}${tpsSuffix}`
 				: `${theme.bold("Inspector")} ${theme.fg("dim", "·")} ${colorizeWorker("coordinator", "coordinator", true)} ${theme.fg("muted", `(${coordState})`)} ${theme.fg("dim", "·")} ${theme.fg("muted", "Swarm Coordinator")}`;
 
 			const lines: string[] = [clipWidth(headerText, width)];
@@ -1509,8 +1550,13 @@ export function createSwarmBoardComponent(
 			const modelLabel = worker
 				? shortModelName(worker.model) || "default"
 				: "Swarm Coordinator";
+			const workerTps = worker ? getWorkerAvgTps(snapshot, memberName) : undefined;
+			const tpsSuffix =
+				workerTps !== undefined
+					? ` ${theme.fg("dim", "·")} ${theme.fg("accent", formatFullTps(workerTps))}`
+					: "";
 
-			headerBase = `${colorizeRgb(BLUE_ACCENT, "Inspector (zoomed)", true)} ${theme.fg("dim", "·")} ${colorizeWorker(memberName, memberName, true)} ${theme.fg("muted", `(${stateLabel})`)} ${theme.fg("dim", "·")} ${theme.fg("muted", modelLabel)}`;
+			headerBase = `${colorizeRgb(BLUE_ACCENT, "Inspector (zoomed)", true)} ${theme.fg("dim", "·")} ${colorizeWorker(memberName, memberName, true)} ${theme.fg("muted", `(${stateLabel})`)} ${theme.fg("dim", "·")} ${theme.fg("muted", modelLabel)}${tpsSuffix}`;
 			footerSubject = `Member ${memberIdx + 1}/${names.length} (${memberName})`;
 
 			if (worker) {
@@ -1523,6 +1569,11 @@ export function createSwarmBoardComponent(
 				contentLines.push(
 					`  ${theme.fg("muted", "Model:")} ${modelFull}   ${theme.fg("muted", "Owner:")} ${owner}`,
 				);
+				if (workerTps !== undefined) {
+					contentLines.push(
+						`  ${theme.fg("muted", "Avg TPS:")} ${theme.fg("accent", formatFullTps(workerTps))}`,
+					);
+				}
 				const wsMode = safeNonEmptyStr(worker.workspaceMode, "inherit");
 				const wsPath = safeStr(worker.workspacePath);
 				const wsBranch =

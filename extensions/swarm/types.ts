@@ -182,4 +182,8 @@ export interface SwarmSnapshot {
 	coordinatorState?: WorkerState;
 	/** Maximum number of workers allowed to run turns concurrently. */
 	maxConcurrentWorkers?: number;
+	/** Whether tps-tracker integration is active for this session. */
+	tpsEnabled?: boolean;
+	/** Per-worker average tokens/sec (workers only), keyed by worker name. */
+	workerAvgTps?: Record<string, number>;
 }
